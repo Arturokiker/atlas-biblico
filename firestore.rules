@@ -1,0 +1,113 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// Collection maps/{mapId} (ID: ^[a-z0-9-]+$):
+//   - id: string (required, immutable, matches mapId, <= 100)
+//   - slug: string (required, <= 100, ^[a-z0-9-]+$)
+//   - title: string (required, 1..160 chars)
+//   - category: string (required, 1..60 chars)
+//   - imageSource: string (required, 'local')
+//   - imageUrl: string (required, empty string '')
+//   - localFileName: string (optional, <= 160 chars, original filename hint for local linking)
+//   - refW: int (required, 1..20000)
+//   - refH: int (required, 1..20000)
+//   - labelCount: int (required, 0..2000)
+//   - labelsJson: string (required, 2..450000 chars, serialized polygon labels)
+//   - missingLabels: list (optional, <= 150 items)
+//   - ownerId: string (required, immutable, equals creator auth.uid, <= 128)
+//   - createdAt: string (required, immutable, <= 64)
+//   - updatedAt: string (required, <= 64)
+//
+// Collection map_images/{mapId} (LEGACY — read/delete only for one-time migration to local IndexedDB):
+//   - All creates and updates are hard-denied.
+//   - Only the authorized owner matching resource.data.ownerId may get, list, or delete legacy docs.
+//
+// Access Matrix:
+// Single-owner private atlas (authorized owner email arenreve@gmail.com with verified email).
+// - maps/{mapId}: get/list/update/delete only by authorized owner matching resource.data.ownerId;
+//   create only by authorized owner with request.resource.data.ownerId == request.auth.uid.
+// - map_images/{mapId}: get/list/delete only by authorized owner matching resource.data.ownerId;
+//   create/update denied (zero images stored in the cloud).
+// - All other paths: denied.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAuthorizedOwner() {
+      return isAuthenticated()
+        && request.auth.token.email == 'arenreve@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isDocOwner() {
+      return isAuthorizedOwner() && resource.data.ownerId == request.auth.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidSlug(s) {
+      return s is string && s.size() >= 1 && s.size() <= 100 && s.matches('^[a-z0-9-]+$');
+    }
+
+    function isValidMap(data, mapId) {
+      return hasRequiredFields([
+          'id', 'slug', 'title', 'category', 'imageSource', 'imageUrl',
+          'refW', 'refH', 'labelCount', 'labelsJson', 'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields([
+          'id', 'slug', 'title', 'category', 'imageSource', 'imageUrl', 'localFileName',
+          'refW', 'refH', 'labelCount', 'labelsJson', 'missingLabels',
+          'ownerId', 'createdAt', 'updatedAt'
+        ])
+        && data.id == mapId
+        && isValidSlug(data.id)
+        && isValidSlug(data.slug)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 60
+        && data.imageSource == 'local'
+        && data.imageUrl == ''
+        && (!('localFileName' in data) || (data.localFileName is string && data.localFileName.size() <= 160))
+        && data.refW is int && data.refW >= 1 && data.refW <= 20000
+        && data.refH is int && data.refH >= 1 && data.refH <= 20000
+        && data.labelCount is int && data.labelCount >= 0 && data.labelCount <= 2000
+        && data.labelsJson is string && data.labelsJson.size() >= 2 && data.labelsJson.size() <= 450000
+        && (!('missingLabels' in data) || (data.missingLabels is list && data.missingLabels.size() <= 150))
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.createdAt is string && data.createdAt.size() >= 10 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() >= 10 && data.updatedAt.size() <= 64;
+    }
+
+    match /maps/{mapId} {
+      allow get, list: if isDocOwner();
+      allow create: if isAuthorizedOwner()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidMap(request.resource.data, mapId);
+      allow update: if isDocOwner()
+        && areImmutableFieldsUnchanged(['id', 'ownerId', 'createdAt'])
+        && isValidMap(request.resource.data, mapId);
+      allow delete: if isDocOwner();
+    }
+
+    match /map_images/{mapId} {
+      allow get, list, delete: if isDocOwner();
+      allow create, update: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

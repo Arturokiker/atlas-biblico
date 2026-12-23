@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "straight-provider-wpd8p",
+    "production": "straight-provider-wpd8p"
+  }
+}

@@ -1,0 +1,11 @@
+node_modules/
+dist/maps/
+dist/data/
+.env
+.env.*
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+
+*.traineddata

@@ -1,0 +1,123 @@
+{
+  "entities": {
+    "BiblicalMap": {
+      "title": "BiblicalMap",
+      "description": "Metadata and serialized label polygons for a biblical map (coordinates only; no image bytes stored in Firestore).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Stable map identifier slug.",
+          "maxLength": 100,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "slug": {
+          "type": "string",
+          "description": "URL-safe slug for the map.",
+          "maxLength": 100,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Display title of the map in Spanish.",
+          "maxLength": 160
+        },
+        "category": {
+          "type": "string",
+          "description": "Historical/biblical period category.",
+          "maxLength": 60
+        },
+        "imageSource": {
+          "type": "string",
+          "description": "Always 'local' — map image files live strictly in browser IndexedDB on the user's device.",
+          "enum": ["local"]
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "Always empty string '' because zero map images are hosted in the cloud.",
+          "maxLength": 0
+        },
+        "localFileName": {
+          "type": "string",
+          "description": "Optional original filename hint used to auto-match files when the user links their local map folder.",
+          "maxLength": 160
+        },
+        "refW": {
+          "type": "integer",
+          "description": "Reference image width in pixels."
+        },
+        "refH": {
+          "type": "integer",
+          "description": "Reference image height in pixels."
+        },
+        "labelCount": {
+          "type": "integer",
+          "description": "Number of labels currently stored in labelsJson."
+        },
+        "labelsJson": {
+          "type": "string",
+          "description": "JSON-serialized array of {t, c, type, manual} label polygons (nested arrays are flattened via JSON string).",
+          "maxLength": 450000
+        },
+        "missingLabels": {
+          "type": "array",
+          "description": "Optional list of detected place names still pending manual placement on the map.",
+          "maxItems": 150
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the map owner.",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO timestamp of creation.",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO timestamp of last update.",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "id",
+        "slug",
+        "title",
+        "category",
+        "imageSource",
+        "imageUrl",
+        "refW",
+        "refH",
+        "labelCount",
+        "labelsJson",
+        "ownerId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LegacyMapImage": {
+      "title": "LegacyMapImage",
+      "description": "Legacy collection kept read/delete-only strictly so the owner can auto-migrate existing cloud images into local IndexedDB and delete them from Firestore. All creates and updates are denied.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the legacy image owner.",
+          "maxLength": 128
+        }
+      },
+      "required": ["ownerId"]
+    }
+  },
+  "firestore": {
+    "/maps/{mapId}": {
+      "schema": "BiblicalMap",
+      "description": "Private catalog of biblical maps and their serialized label polygons (no images)."
+    },
+    "/map_images/{mapId}": {
+      "schema": "LegacyMapImage",
+      "description": "Legacy read/delete-only collection for one-time migration and cleanup; writes are hard-denied."
+    }
+  }
+}
