@@ -23,6 +23,7 @@ export function createViewer(
     exactTarget: null,
     broadQuery: '',
     activeSuggestionIdx: -1,
+    mobileListCollapsed: false,
     searchResults: [],
     activeMapId: null,
     activeMatchIdx: 0,
@@ -55,6 +56,7 @@ export function createViewer(
           <div class="search-meta">
             <span id="v-search-status">Cargando mapas...</span>
             <span id="v-total-places"></span>
+            <button type="button" id="v-mobile-list-toggle" class="mobile-list-toggle" aria-expanded="true">▲ Ocultar lista</button>
           </div>
           <div id="v-suggestions" class="suggestions-dropdown"></div>
         </div>
@@ -100,10 +102,12 @@ export function createViewer(
     </div>
   `;
 
+  const sidebarEl = container.querySelector('.viewer-sidebar');
   const searchInput = container.querySelector('#v-search-input');
   const clearBtn = container.querySelector('#v-search-clear');
   const statusEl = container.querySelector('#v-search-status');
   const totalPlacesEl = container.querySelector('#v-total-places');
+  const mobileToggleBtn = container.querySelector('#v-mobile-list-toggle');
   const suggestionsEl = container.querySelector('#v-suggestions');
   const sidebarScroll = container.querySelector('#v-sidebar-scroll');
   const stageEl = container.querySelector('#v-stage');
@@ -127,6 +131,22 @@ export function createViewer(
   imgEl = container.querySelector('#v-img');
   svgEl = container.querySelector('#v-svg');
   labelsEl = container.querySelector('#v-labels');
+
+  function setMobileListCollapsed(collapsed, { refit = false } = {}) {
+    state.mobileListCollapsed = Boolean(collapsed);
+    sidebarEl?.classList.toggle('list-collapsed', state.mobileListCollapsed);
+    if (mobileToggleBtn) {
+      mobileToggleBtn.textContent = state.mobileListCollapsed ? '▼ Ver lista' : '▲ Ocultar lista';
+      mobileToggleBtn.setAttribute('aria-expanded', String(!state.mobileListCollapsed));
+    }
+    if (refit && worldEl.style.display !== 'none') {
+      requestAnimationFrame(() => {
+        const matches = getActiveMatches();
+        if (matches[state.activeMatchIdx]) focusOnMatch(matches[state.activeMatchIdx]);
+        else fitToViewport();
+      });
+    }
+  }
 
   function getActiveMap() {
     const maps = getMaps();
@@ -398,6 +418,7 @@ export function createViewer(
           state.broadQuery = '';
           state.activeSuggestionIdx = -1;
           suggestionsEl.classList.remove('open');
+          if (window.innerWidth <= 900) setMobileListCollapsed(false);
           runSearch(true);
           return;
         }
@@ -408,6 +429,7 @@ export function createViewer(
         state.activeSuggestionIdx = -1;
         searchInput.value = btn.dataset.text;
         suggestionsEl.classList.remove('open');
+        if (window.innerWidth <= 900) setMobileListCollapsed(true, { refit: true });
         runSearch(true);
       });
     });
@@ -524,12 +546,14 @@ export function createViewer(
       sidebarScroll.querySelectorAll('.result-card').forEach((card) => {
         card.addEventListener('click', (e) => {
           if (e.target.closest('.match-chip')) return;
+          if (window.innerWidth <= 900) setMobileListCollapsed(true, { refit: true });
           selectMap(card.dataset.mapId, 0, true);
         });
       });
       sidebarScroll.querySelectorAll('.match-chip').forEach((chip) => {
         chip.addEventListener('click', (e) => {
           e.stopPropagation();
+          if (window.innerWidth <= 900) setMobileListCollapsed(true, { refit: true });
           selectMap(chip.dataset.mapId, Number(chip.dataset.matchIdx), true);
         });
       });
@@ -575,7 +599,10 @@ export function createViewer(
     `;
 
     sidebarScroll.querySelectorAll('.map-list-item').forEach((btn) => {
-      btn.addEventListener('click', () => selectMap(btn.dataset.mapId, 0, true));
+      btn.addEventListener('click', () => {
+        if (window.innerWidth <= 900) setMobileListCollapsed(true, { refit: true });
+        selectMap(btn.dataset.mapId, 0, true);
+      });
     });
     sidebarScroll.querySelectorAll('.place-index-chip').forEach((chip) => {
       chip.addEventListener('click', () => {
@@ -587,6 +614,7 @@ export function createViewer(
         state.query = item.t;
         searchInput.value = item.t;
         clearBtn.classList.add('visible');
+        if (window.innerWidth <= 900) setMobileListCollapsed(true, { refit: true });
         runSearch(false, activeMap.id, item.t);
       });
     });
@@ -637,12 +665,25 @@ export function createViewer(
   }
 
   // Eventos de búsqueda
+  mobileToggleBtn?.addEventListener('click', () => {
+    setMobileListCollapsed(!state.mobileListCollapsed, { refit: true });
+  });
+
+  searchInput.addEventListener('focus', () => {
+    if (window.innerWidth <= 900 && state.mobileListCollapsed) {
+      setMobileListCollapsed(false);
+    }
+  });
+
   let searchTimer = null;
   searchInput.addEventListener('input', () => {
     state.query = searchInput.value;
     state.exactTarget = null;
     state.broadQuery = '';
     state.activeSuggestionIdx = -1;
+    if (window.innerWidth <= 900 && state.mobileListCollapsed) {
+      setMobileListCollapsed(false);
+    }
     clearBtn.classList.toggle('visible', state.query.length > 0);
     renderSuggestions();
     clearTimeout(searchTimer);
