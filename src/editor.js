@@ -709,9 +709,16 @@ export function createEditor(
       toast?.('Espera a que la imagen del mapa termine de cargar', 'error');
       return;
     }
+    const aspect = Math.max(natW / Math.max(1, natH), natH / Math.max(1, natW));
+    const isDetailed = aspect >= 1.45 || Math.max(natW, natH) >= 1800;
+    const minDim = Math.min(natW, natH);
+    const resWarn =
+      minDim < 700
+        ? `\n\n⚠️ Nota: la resolución es baja (${natW} × ${natH} px); si tienes una versión más nítida, súbela para mejor precisión.`
+        : '';
     if (
       !confirm(
-        `¿Re-escanear "${workingMap.title}" automáticamente? La imagen se procesa de forma temporal sin guardarse en ningún servidor. Se reemplazarán las etiquetas actuales (puedes deshacer con Ctrl+Z antes de guardar).`
+        `¿Re-escanear "${workingMap.title}" automáticamente?\nResolución de esta imagen: ${natW} × ${natH} px${isDetailed ? ' (se usará escaneo detallado por cuadrantes)' : ''}.${resWarn}\n\nLa imagen se procesa de forma temporal sin guardarse en ningún servidor. Se reemplazarán las etiquetas actuales (puedes deshacer con Ctrl+Z antes de guardar).`
       )
     ) {
       return;
@@ -719,14 +726,19 @@ export function createEditor(
 
     const origText = btnRescan.textContent;
     btnRescan.disabled = true;
-    btnRescan.textContent = 'Escaneando...';
+    btnRescan.textContent = isDetailed ? 'Escaneando zonas...' : 'Escaneando...';
     try {
       const result = await runMapScanPipeline(img, {
         contrast: true,
+        detailed: isDetailed,
         onProgress: (msg, pct) => {
           btnRescan.title = msg;
           btnRescan.textContent =
-            pct >= 80 ? 'Afinando zonas...' : pct >= 60 ? 'Analizando mapa...' : 'Escaneando...';
+            msg.includes('cuadrantes') || msg.includes('zonas')
+              ? 'Escaneando zonas...'
+              : pct >= 60
+                ? 'Analizando mapa...'
+                : 'Escaneando...';
         }
       });
       const sx = result.width ? natW / result.width : 1;

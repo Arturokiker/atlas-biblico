@@ -66,9 +66,21 @@ function buildOcrCanvas(img, targetW, targetH, upscale = 1, contrast = false) {
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-  // Preprocesamiento suave para mapas: suprime líneas rojas de ruta y realza tinta oscura/azul
+  // Preprocesamiento adaptativo para mapas (incluyendo relieve verde/sombreado):
+  // suprime líneas rojas de ruta y normaliza respecto al percentil 70 del fondo.
   const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const d = id.data;
+  const totalPx = Math.floor(d.length / 4);
+  const stride = Math.max(1, Math.floor(totalPx / 12000));
+  const samples = [];
+  for (let p = 0; p < totalPx; p += stride) {
+    const i = p * 4;
+    samples.push(0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]);
+  }
+  samples.sort((a, b) => a - b);
+  const p70 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.7))] ?? 210;
+  const bgLum = Math.max(125, Math.min(245, p70));
+
   for (let i = 0; i < d.length; i += 4) {
     const r = d[i];
     const g = d[i + 1];
@@ -76,11 +88,12 @@ function buildOcrCanvas(img, targetW, targetH, upscale = 1, contrast = false) {
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
     const isStrongRedLine = r > 155 && r - g > 65 && r - b > 65;
     if (contrast) {
-      const base = isStrongRedLine ? 235 : lum;
-      const enhanced = Math.min(255, Math.max(0, (base - 135) * 1.65 + 135));
+      const base = isStrongRedLine ? 245 : lum;
+      const norm = Math.min(255, Math.max(0, (base / bgLum) * 245));
+      const enhanced = Math.min(255, Math.max(0, (norm - 165) * 1.45 + 165));
       d[i] = d[i + 1] = d[i + 2] = enhanced;
     } else if (isStrongRedLine) {
-      d[i] = d[i + 1] = d[i + 2] = 225;
+      d[i] = d[i + 1] = d[i + 2] = 245;
     } else {
       d[i] = d[i + 1] = d[i + 2] = lum;
     }
@@ -324,17 +337,219 @@ function buildRefinementCrops(img, labels, refineIndices, refW, refH) {
   return crops;
 }
 
+function getBoxIoU(a, b) {
+  const ix0 = Math.max(a.minX, b.minX);
+  const iy0 = Math.max(a.minY, b.minY);
+  const ix1 = Math.min(a.maxX, b.maxX);
+  const iy1 = Math.min(a.maxY, b.maxY);
+  const inter = Math.max(0, ix1 - ix0) * Math.max(0, iy1 - iy0);
+  if (inter <= 0) return 0;
+  const union = a.w * a.h + b.w * b.h - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+function normLabelText(s) {
+  return String(s || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]/g, '');
+}
+
+function buildDenseScanTiles(img, refW, refH) {
+  const aspect = refW / Math.max(1, refH);
+  let cols = 2;
+  let rows = 2;
+  if (aspect <= 1 / 1.45) {
+    cols = 2;
+    rows = 3;
+  } else if (aspect >= 1.45) {
+    cols = 3;
+    rows = 2;
+  }
+
+  const overlap = 0.16;
+  const stepX = refW / cols;
+  const stepY = refH / rows;
+  const natW = img.naturalWidth || refW;
+  const natH = img.naturalHeight || refH;
+  const scaleX = natW / Math.max(1, refW);
+  const scaleY = natH / Math.max(1, refH);
+  const maxTileDim = 1024;
+
+  const tiles = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      let x0 = c * stepX - (c > 0 ? stepX * overlap : 0);
+      let x1 = (c + 1) * stepX + (c < cols - 1 ? stepX * overlap : 0);
+      let y0 = r * stepY - (r > 0 ? stepY * overlap : 0);
+      let y1 = (r + 1) * stepY + (r < rows - 1 ? stepY * overlap : 0);
+
+      x0 = Math.max(0, Math.round(x0));
+      y0 = Math.max(0, Math.round(y0));
+      x1 = Math.min(refW, Math.round(x1));
+      y1 = Math.min(refH, Math.round(y1));
+      const w = Math.max(1, x1 - x0);
+      const h = Math.max(1, y1 - y0);
+
+      const outScale = Math.min(1, maxTileDim / Math.max(w, h));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * outScale));
+      canvas.height = Math.max(1, Math.round(h * outScale));
+      const ctx = canvas.getContext('2d');
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        img,
+        x0 * scaleX,
+        y0 * scaleY,
+        w * scaleX,
+        h * scaleY,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+      const imageDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+
+      tiles.push({ x0, y0, w, h, imageDataUrl });
+    }
+  }
+  return tiles;
+}
+
+export function mergeTileDetections(detections, _ocrLabels, refW) {
+  const sameTextDist = Math.max(55, refW * 0.055);
+  const items = (detections || [])
+    .filter((d) => d && d.t && Array.isArray(d.c) && d.c.length >= 3)
+    .map((d) => ({
+      t: String(d.t).trim(),
+      c: d.c,
+      type: d.type === 'poly' ? 'poly' : 'rect',
+      manual: false,
+      edgeMargin: typeof d.edgeMargin === 'number' ? d.edgeMargin : 9999,
+      box: getLabelBox(d.c),
+      norm: normLabelText(d.t)
+    }));
+
+  // Priorizar cajas completas alejadas del borde de corte y textos más largos
+  items.sort((a, b) => {
+    if (Math.abs(b.edgeMargin - a.edgeMargin) > 8) return b.edgeMargin - a.edgeMargin;
+    return b.norm.length - a.norm.length;
+  });
+
+  const kept = [];
+  for (const cand of items) {
+    if (!cand.norm) continue;
+    let isDup = false;
+    for (const ex of kept) {
+      const iou = getBoxIoU(cand.box, ex.box);
+      const cont = getBoxContainment(cand.box, ex.box);
+      const dist = Math.hypot(cand.box.cx - ex.box.cx, cand.box.cy - ex.box.cy);
+      const sameOrPrefix =
+        cand.norm === ex.norm ||
+        (Math.min(cand.norm.length, ex.norm.length) >= 3 &&
+          (cand.norm.includes(ex.norm) || ex.norm.includes(cand.norm)));
+
+      if (sameOrPrefix && (dist < sameTextDist || iou >= 0.15 || cont >= 0.35)) {
+        isDup = true;
+        break;
+      }
+      if (iou >= 0.45 && sameOrPrefix) {
+        isDup = true;
+        break;
+      }
+      if (iou >= 0.25 && cont >= 0.55 && Math.abs(cand.box.cy - ex.box.cy) < 12) {
+        isDup = true;
+        break;
+      }
+    }
+    if (!isDup) kept.push(cand);
+  }
+
+  return kept.map(({ t, c, type, manual }) => ({ t, c, type, manual }));
+}
+
+async function runTiledVisionScan(img, refW, refH, token, onProgress, startPct = 20, endPct = 95) {
+  const tiles = buildDenseScanTiles(img, refW, refH);
+  const batchSize = 3;
+  const allDetections = [];
+
+  for (let i = 0; i < tiles.length; i += batchSize) {
+    const batch = tiles.slice(i, i + batchSize);
+    const doneBefore = i;
+    const pct = startPct + Math.round(((doneBefore + batch.length) / tiles.length) * (endPct - startPct));
+    onProgress?.(
+      `Escaneando zonas en alta nitidez (${Math.min(tiles.length, doneBefore + batch.length)}/${tiles.length})...`,
+      Math.min(endPct, pct)
+    );
+    const res = await fetch('/api/scan-tiles', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {})
+      },
+      body: JSON.stringify({
+        width: refW,
+        height: refH,
+        tiles: batch
+      })
+    });
+    if (!res.ok) {
+      throw new Error(`Error al analizar cuadrantes (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    if (Array.isArray(data.detections)) {
+      allDetections.push(...data.detections);
+    }
+  }
+
+  return mergeTileDetections(allDetections, [], refW);
+}
+
 /**
- * Pipeline compartido de escaneo: Tesseract.js (OCR preciso en español) +
- * Gemma 4 Vision Grounding en /api/scan-refine (detecta textos curvos, azules, pequeños y recuadros de zoom) +
- * Refinamiento de recortes ampliados en /api/scan-refine-crops para etiquetas no ancladas a OCR.
+ * Pipeline compartido de escaneo:
+ * - Modo detallado (mapas altos/grandes o densos): escaneo por cuadrantes ampliados en /api/scan-tiles.
+ * - Modo estándar: Tesseract.js (contraste adaptativo) + /api/scan-refine + /api/scan-refine-crops,
+ *   con escalación automática a cuadrantes si la pasada general devuelve 0 cajas de visión.
  */
-export async function runMapScanPipeline(img, { contrast = true, onProgress } = {}) {
+export async function runMapScanPipeline(
+  img,
+  { contrast = true, detailed = false, onProgress } = {}
+) {
   onProgress?.('Preparando imagen de alta nitidez...', 10);
-  const comp = compressImage(img, 1400, 680000, 0.82);
+  const natW = img.naturalWidth || 1200;
+  const natH = img.naturalHeight || 900;
+  const maxRefDim = 1800;
+  const refScale = Math.min(1, maxRefDim / Math.max(natW, natH));
+  const refW = Math.max(1, Math.round(natW * refScale));
+  const refH = Math.max(1, Math.round(natH * refScale));
+  const comp = compressImage(img, maxRefDim, 680000, 0.82);
+  const token = await getCurrentIdToken();
+
+  // Modo detallado directo por cuadrantes en alta nitidez
+  if (detailed) {
+    const labels = await runTiledVisionScan(img, comp.width, comp.height, token, onProgress, 18, 94);
+    return {
+      width: comp.width,
+      height: comp.height,
+      dataUrl: comp.dataUrl,
+      mimeType: comp.mimeType,
+      labels,
+      missingLabels: [],
+      engine: 'gemma-4-tiles'
+    };
+  }
+
   const visionComp = compressImage(img, 1280, 520000, 0.8);
-  const upscale = Math.max(comp.width, comp.height) <= 1400 ? 2 : 1;
-  const ocrCanvas = buildOcrCanvas(img, comp.width, comp.height, upscale, contrast);
+  const ocrBaseW = Math.min(natW, 2000);
+  const ocrBaseH = Math.round(natH * (ocrBaseW / Math.max(1, natW)));
+  const maxOcrTarget = 2600;
+  const desiredUpscale = Math.max(ocrBaseW, ocrBaseH) <= 1400 ? 1.8 : 1.0;
+  const upscale = Math.min(desiredUpscale, maxOcrTarget / Math.max(ocrBaseW, ocrBaseH));
+  const ocrCanvas = buildOcrCanvas(img, ocrBaseW, ocrBaseH, upscale, contrast);
+  const ocrToCompX = comp.width / Math.max(1, ocrCanvas.width);
+  const ocrToCompY = comp.height / Math.max(1, ocrCanvas.height);
 
   onProgress?.('Iniciando lector de texto...', 18);
   const worker = await createWorker('spa', 1, {
@@ -342,7 +557,7 @@ export async function runMapScanPipeline(img, { contrast = true, onProgress } = 
       if (m.status === 'recognizing text') {
         onProgress?.(
           `Leyendo nombres base (${Math.round((m.progress || 0) * 100)}%)...`,
-          22 + (m.progress || 0) * 38
+          22 + (m.progress || 0) * 34
         );
       }
     }
@@ -355,22 +570,27 @@ export async function runMapScanPipeline(img, { contrast = true, onProgress } = 
       preserve_interword_spaces: '1'
     });
     const res = await worker.recognize(ocrCanvas, {}, { blocks: true });
-    rawLabels = dedupeLabels(extractLabelsFromBlocks(res?.data?.blocks, 1 / upscale));
+    rawLabels = dedupeLabels(
+      extractLabelsFromBlocks(res?.data?.blocks, 1).map((item) => ({
+        ...item,
+        c: item.c.map((p) => [Math.round(p[0] * ocrToCompX), Math.round(p[1] * ocrToCompY)])
+      }))
+    );
   } finally {
     await worker.terminate();
   }
 
   onProgress?.(
     'Detectando todos los nombres y coordenadas (incluidos ríos y textos curvos)...',
-    68
+    64
   );
 
-  const token = await getCurrentIdToken();
   let refined = {
     labels: rawLabels.map(({ t, c, type, manual }) => ({ t, c, type, manual })),
     refineIndices: [],
     missingLabels: [],
-    engine: 'local'
+    engine: 'local',
+    visionCount: 0
   };
 
   try {
@@ -392,6 +612,39 @@ export async function runMapScanPipeline(img, { contrast = true, onProgress } = 
     }
   } catch (err) {
     console.warn('No se pudo contactar refinador en línea, usando OCR directo:', err);
+  }
+
+  // Escalación automática: si la pasada general devolvió 0 cajas de visión,
+  // reintentar por cuadrantes en alta nitidez (resuelve mapas densos o muy alargados).
+  if ((refined.visionCount ?? 0) === 0 && refW > 0 && refH > 0) {
+    onProgress?.(
+      'Mapa muy denso detectado: escaneando por cuadrantes en alta nitidez...',
+      74
+    );
+    try {
+      const tiledLabels = await runTiledVisionScan(
+        img,
+        comp.width,
+        comp.height,
+        token,
+        onProgress,
+        74,
+        96
+      );
+      if (tiledLabels.length > 0) {
+        return {
+          width: comp.width,
+          height: comp.height,
+          dataUrl: comp.dataUrl,
+          mimeType: comp.mimeType,
+          labels: tiledLabels,
+          missingLabels: [],
+          engine: 'gemma-4-tiles'
+        };
+      }
+    } catch (err) {
+      console.warn('No se pudo escalar a escaneo por cuadrantes:', err);
+    }
   }
 
   const labels = Array.isArray(refined.labels) ? refined.labels : [];
@@ -417,19 +670,13 @@ export async function runMapScanPipeline(img, { contrast = true, onProgress } = 
         if (cropRes.ok) {
           const cropData = await cropRes.json();
           const refineSet = new Set(refineIndices);
-          const normKey = (s) =>
-            String(s || '')
-              .toLowerCase()
-              .normalize('NFD')
-              .replace(/[\u0300-\u036f]/g, '')
-              .replace(/[^a-z0-9]/g, '');
 
           for (const upd of cropData.updates || []) {
             if (!upd || !Number.isInteger(upd.idx) || !labels[upd.idx] || !Array.isArray(upd.c)) {
               continue;
             }
             const target = labels[upd.idx];
-            const targetNorm = normKey(target.t);
+            const targetNorm = normLabelText(target.t);
             const oldBox = getLabelBox(target.c);
             const newBox = getLabelBox(upd.c);
             const newArea = newBox.w * newBox.h;
@@ -437,7 +684,7 @@ export async function runMapScanPipeline(img, { contrast = true, onProgress } = 
             let blocksAnchored = false;
             for (let j = 0; j < labels.length; j++) {
               if (j === upd.idx || refineSet.has(j)) continue;
-              if (normKey(labels[j].t) === targetNorm) continue;
+              if (normLabelText(labels[j].t) === targetNorm) continue;
               const anchorBox = getLabelBox(labels[j].c);
               const anchorArea = anchorBox.w * anchorBox.h;
               const ratio = Math.max(newArea, anchorArea) / Math.max(1, Math.min(newArea, anchorArea));
@@ -520,9 +767,14 @@ export function createScanner(container, { getUser, toast, onMapSaved }) {
                 </select>
               </div>
 
-              <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;color:var(--ink-muted);margin-bottom:14px;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;color:var(--ink-muted);margin-bottom:8px;">
                 <input type="checkbox" id="s-contrast" checked>
                 Reforzar contraste y suprimir líneas rojas antes de escanear
+              </label>
+
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;color:var(--ink-muted);margin-bottom:14px;">
+                <input type="checkbox" id="s-detailed">
+                Modo mapa detallado (escanear por cuadrantes para letra pequeña)
               </label>
 
               <div style="display:flex;gap:10px;flex-wrap:wrap;">
@@ -539,7 +791,8 @@ export function createScanner(container, { getUser, toast, onMapSaved }) {
             </div>
 
             <div>
-              <div style="font-size:0.8rem;font-weight:700;color:var(--ink-muted);margin-bottom:8px;" id="s-preview-label">Vista previa</div>
+              <div style="font-size:0.8rem;font-weight:700;color:var(--ink-muted);margin-bottom:4px;" id="s-preview-label">Vista previa</div>
+              <div id="s-res-diag" style="font-size:0.78rem;margin-bottom:8px;line-height:1.4;display:none;"></div>
               <div class="scan-preview-wrap" id="s-preview-wrap" style="min-height:180px;width:100%;display:flex;align-items:center;justify-content:center;background:var(--bg);">
                 <span style="font-size:0.84rem;color:var(--ink-soft);">Selecciona una imagen para verla aquí</span>
               </div>
@@ -557,6 +810,7 @@ export function createScanner(container, { getUser, toast, onMapSaved }) {
   const titleInput = container.querySelector('#s-title');
   const catInput = container.querySelector('#s-category');
   const contrastChk = container.querySelector('#s-contrast');
+  const detailedChk = container.querySelector('#s-detailed');
   const btnScan = container.querySelector('#s-btn-scan');
   const btnSave = container.querySelector('#s-btn-save');
   const progressWrap = container.querySelector('#s-progress');
@@ -564,6 +818,7 @@ export function createScanner(container, { getUser, toast, onMapSaved }) {
   const progressBar = container.querySelector('#s-progress-bar');
   const previewWrap = container.querySelector('#s-preview-wrap');
   const previewLabel = container.querySelector('#s-preview-label');
+  const resDiagEl = container.querySelector('#s-res-diag');
   const summaryEl = container.querySelector('#s-results-summary');
 
   function setProgress(text, pct) {
@@ -599,12 +854,31 @@ export function createScanner(container, { getUser, toast, onMapSaved }) {
     try {
       loadedImg = await fileToImage(file);
       loadedFile = file;
-      const comp = compressImage(loadedImg, 1400, 680000);
+      const natW = loadedImg.naturalWidth;
+      const natH = loadedImg.naturalHeight;
+      const minDim = Math.min(natW, natH);
+      const maxDim = Math.max(natW, natH);
+      const aspect = maxDim / Math.max(1, minDim);
+      const autoDetailed = aspect >= 1.45 || maxDim >= 1800;
+      detailedChk.checked = autoDetailed;
+
+      const comp = compressImage(loadedImg, 1800, 680000);
       dropTitle.textContent = file.name;
       if (!titleInput.value.trim()) {
         titleInput.value = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
       }
-      previewLabel.textContent = `Vista previa (${loadedImg.naturalWidth} × ${loadedImg.naturalHeight} px original)`;
+      previewLabel.textContent = `Vista previa (${natW} × ${natH} px original)`;
+      resDiagEl.style.display = 'block';
+      if (minDim < 700) {
+        resDiagEl.style.color = '#8c5f08';
+        resDiagEl.textContent = `⚠️ Resolución baja (${natW} × ${natH} px): las letras muy pequeñas pueden salir borrosas; si tienes una imagen más grande, súbela para mejor precisión.`;
+      } else if (autoDetailed) {
+        resDiagEl.style.color = 'var(--sea)';
+        resDiagEl.textContent = `✓ Buena nitidez (${natW} × ${natH} px) — Modo detallado por cuadrantes activado automáticamente.`;
+      } else {
+        resDiagEl.style.color = 'var(--ink-muted)';
+        resDiagEl.textContent = `✓ Resolución adecuada (${natW} × ${natH} px).`;
+      }
       renderPreview(comp.dataUrl, comp.width, comp.height, []);
       btnScan.disabled = false;
     } catch (err) {
@@ -634,6 +908,7 @@ export function createScanner(container, { getUser, toast, onMapSaved }) {
     try {
       const result = await runMapScanPipeline(loadedImg, {
         contrast: contrastChk.checked,
+        detailed: detailedChk.checked,
         onProgress: setProgress
       });
 

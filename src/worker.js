@@ -134,14 +134,20 @@ function normText(s) {
     .replace(/[^a-z0-9]/g, '');
 }
 
+const VALID_2CHAR_PLACES = new Set(['ur', 'on', 'no', 'uz', 'ai']);
+
 function isLikelyNoise(text) {
   const s = (text || '').trim();
   if (s.length < 2) return true;
   if (/^[A-I]$/i.test(s)) return true;
   if (/^\d{1,3}$/.test(s)) return true;
   if (/^[\d\s.,:;!?'"`\-_()\[\]{}|\\/@#$%^&*+=<>~]+$/.test(s)) return true;
-  if (/^(0\s*mi|0\s*km|mi|km|n|rutas|leyenda)$/i.test(s)) return true;
+  if (/^(0\s*mi|0\s*km|mi|km|n|rutas|leyenda|escala|mapa\s+detallado|mapa)$/i.test(s)) return true;
   if (!/[a-záéíóúüñA-ZÁÉÍÓÚÜÑ]{2,}/.test(s)) return true;
+  if (s.length === 2) {
+    if (!VALID_2CHAR_PLACES.has(normText(s)) || !/^[A-ZÁÉÍÓÚÜÑ]/.test(s)) return true;
+  }
+  if (s.length <= 3 && s === s.toLowerCase()) return true;
   return false;
 }
 
@@ -543,7 +549,7 @@ Reglas estrictas de precisión de coordenadas:
 
 IGNORA completamente:
 - La letra N de la brújula, letras de cuadrícula (A-I), números de cuadrícula (1-12).
-- Escalas ("0 km", "0 mi", cifras de distancia) y cuadros de leyenda ("Rutas", "Leyenda").
+- Escalas ("0 km", "0 mi", cifras de distancia), títulos de mapa ("MAPA DETALLADO") y cuadros de leyenda ("Rutas", "Leyenda").
 
 Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 1000 en formato [ymin,xmin,ymax,xmax]:
 [{"box_2d":[ymin,xmin,ymax,xmax],"label":"Nombre exacto con tildes"}]`;
@@ -587,7 +593,8 @@ Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 100
           labels: fused,
           refineIndices,
           missingLabels: [],
-          engine: '@cf/google/gemma-4-26b-a4b-it'
+          engine: '@cf/google/gemma-4-26b-a4b-it',
+          visionCount: visionLabels.length
         });
       }
       console.log(
@@ -595,7 +602,9 @@ Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 100
           level: 'warn',
           msg: 'AI refine fallback',
           model: '@cf/google/gemma-4-26b-a4b-it',
-          error: '0 bounding boxes parsed'
+          error: '0 bounding boxes parsed',
+          rawPreview: extractAiText(resp).slice(0, 220),
+          finishReason: resp?.choices?.[0]?.finish_reason || null
         })
       );
     } catch (err) {
@@ -679,7 +688,8 @@ Devuelve ÚNICAMENTE JSON válido:
       labels: labelsOut,
       refineIndices: [],
       missingLabels: [],
-      engine: 'deterministic'
+      engine: 'deterministic',
+      visionCount: 0
     });
   }
 
@@ -729,7 +739,8 @@ Devuelve ÚNICAMENTE JSON válido:
     labels: refined,
     refineIndices: [],
     missingLabels,
-    engine: usedEngine
+    engine: usedEngine,
+    visionCount: 0
   });
 }
 
@@ -902,6 +913,138 @@ Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 100
   return jsonResponse({ updates: updatesOut, refinedCount: updatesOut.length });
 }
 
+async function handleScanTiles(request, env) {
+  const auth = await verifyFirebaseIdToken(request);
+  if (!auth.ok) {
+    return jsonResponse({ error: auth.error }, auth.status);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: 'Cuerpo JSON inválido' }, 400);
+  }
+
+  const width = Math.max(100, Math.min(8000, Math.round(Number(body.width) || 1200)));
+  const height = Math.max(100, Math.min(8000, Math.round(Number(body.height) || 900)));
+  const rawTiles = Array.isArray(body.tiles) ? body.tiles.slice(0, 4) : [];
+
+  if (!env.AI || rawTiles.length === 0) {
+    return jsonResponse({ detections: [], tileCount: 0, totalDetections: 0 });
+  }
+
+  const validTiles = rawTiles
+    .map((tile) => {
+      if (
+        !tile ||
+        typeof tile.imageDataUrl !== 'string' ||
+        !tile.imageDataUrl.startsWith('data:image/')
+      ) {
+        return null;
+      }
+      const x0 = Math.max(0, Math.min(width - 1, Math.round(Number(tile.x0) || 0)));
+      const y0 = Math.max(0, Math.min(height - 1, Math.round(Number(tile.y0) || 0)));
+      const w = Math.max(10, Math.min(width - x0, Math.round(Number(tile.w) || width)));
+      const h = Math.max(10, Math.min(height - y0, Math.round(Number(tile.h) || height)));
+      return { x0, y0, w, h, imageDataUrl: tile.imageDataUrl };
+    })
+    .filter(Boolean);
+
+  if (validTiles.length === 0) {
+    return jsonResponse({ detections: [], tileCount: 0, totalDetections: 0 });
+  }
+
+  const tilePrompt = `Detecta TODOS los nombres geográficos impresos visibles en este recorte ampliado de un mapa bíblico detallado en español: ciudades, pueblos, aldeas, ríos, arroyos, mares, lagos, valles, montes, desiertos, regiones y tribus.
+
+Reglas estrictas:
+- Cada caja debe rodear ajustadamente SOLO las letras impresas de ese nombre exacto (sin puntos de ciudad, sin nombres vecinos).
+- Incluye obligatoriamente nombres pequeños, letras muy separadas, textos inclinados/curvos y textos en color azul (agua).
+- Si un nombre aparece claramente cortado en el borde del recorte y es ilegible, omítelo.
+- IGNORA letras/números de cuadrícula (A-I, 1-12), brújula (N), escalas ("0 km", "0 mi"), títulos ("MAPA DETALLADO") y leyendas.
+
+Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 1000 en formato [ymin,xmin,ymax,xmax]:
+[{"box_2d":[ymin,xmin,ymax,xmax],"label":"Nombre exacto con tildes"}]`;
+
+  const results = await Promise.all(
+    validTiles.map(async (tile) => {
+      try {
+        const resp = await env.AI.run('@cf/google/gemma-4-26b-a4b-it', {
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: tilePrompt },
+                { type: 'image_url', image_url: { url: tile.imageDataUrl } }
+              ]
+            }
+          ],
+          max_tokens: 4096,
+          temperature: 0,
+          chat_template_kwargs: { enable_thinking: false }
+        });
+
+        const parsed = parseVisionBoxes(resp, tile.w, tile.h);
+        if (parsed.length === 0) {
+          console.log(
+            JSON.stringify({
+              level: 'warn',
+              msg: 'AI tile returned 0 boxes',
+              rawPreview: extractAiText(resp).slice(0, 180)
+            })
+          );
+        }
+        return parsed.map((item) => {
+          const b = getBox(item.c);
+          const margins = [];
+          if (tile.x0 > 0) margins.push(b.minX);
+          if (tile.x0 + tile.w < width) margins.push(tile.w - b.maxX);
+          if (tile.y0 > 0) margins.push(b.minY);
+          if (tile.y0 + tile.h < height) margins.push(tile.h - b.maxY);
+          const edgeMargin = margins.length > 0 ? Math.max(0, Math.round(Math.min(...margins))) : 9999;
+
+          const translated = item.c.map(([px, py]) => [
+            Math.max(0, Math.min(width, tile.x0 + px)),
+            Math.max(0, Math.min(height, tile.y0 + py))
+          ]);
+          return {
+            t: item.t,
+            c: translated,
+            type: 'rect',
+            manual: false,
+            edgeMargin
+          };
+        });
+      } catch (err) {
+        console.log(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'AI tile scan failed',
+            error: String(err)
+          })
+        );
+        return [];
+      }
+    })
+  );
+
+  const detections = results.flat();
+  console.log(
+    JSON.stringify({
+      level: 'info',
+      msg: 'scan-tiles result',
+      tileCount: validTiles.length,
+      totalDetections: detections.length
+    })
+  );
+
+  return jsonResponse({
+    detections,
+    tileCount: validTiles.length,
+    totalDetections: detections.length
+  });
+}
+
 async function fetchEdgeCached(request, env, repoPath, contentType, cacheControl, cors = false) {
   if (env.ASSETS) {
     const assetRes = await env.ASSETS.fetch(request);
@@ -952,7 +1095,11 @@ export default {
       );
     }
 
-    if (pathname === '/api/scan-refine' || pathname === '/api/scan-refine-crops') {
+    if (
+      pathname === '/api/scan-refine' ||
+      pathname === '/api/scan-refine-crops' ||
+      pathname === '/api/scan-tiles'
+    ) {
       if (request.method === 'OPTIONS') {
         return new Response(null, {
           status: 204,
@@ -966,6 +1113,7 @@ export default {
       if (request.method !== 'POST') {
         return jsonResponse({ error: 'Método no permitido' }, 405);
       }
+      if (pathname === '/api/scan-tiles') return handleScanTiles(request, env);
       return pathname === '/api/scan-refine-crops'
         ? handleScanRefineCrops(request, env)
         : handleScanRefine(request, env);
