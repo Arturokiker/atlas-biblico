@@ -57,18 +57,10 @@ function compressImage(img, maxDim = 1400, targetMaxChars = 680000, initialQuali
   return { dataUrl, mimeType: 'image/jpeg', width: w, height: h };
 }
 
-function buildOcrCanvas(img, targetW, targetH, upscale = 1, contrast = false) {
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.round(targetW * upscale);
-  canvas.height = Math.round(targetH * upscale);
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
+function applyAdaptiveMapFilter(ctx, width, height, contrast = false) {
   // Preprocesamiento adaptativo para mapas (incluyendo relieve verde/sombreado):
   // suprime líneas rojas de ruta y normaliza respecto al percentil 70 del fondo.
-  const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const id = ctx.getImageData(0, 0, width, height);
   const d = id.data;
   const totalPx = Math.floor(d.length / 4);
   const stride = Math.max(1, Math.floor(totalPx / 12000));
@@ -99,7 +91,39 @@ function buildOcrCanvas(img, targetW, targetH, upscale = 1, contrast = false) {
     }
   }
   ctx.putImageData(id, 0, 0);
+}
+
+function buildOcrCanvas(img, targetW, targetH, upscale = 1, contrast = false) {
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(targetW * upscale);
+  canvas.height = Math.round(targetH * upscale);
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  applyAdaptiveMapFilter(ctx, canvas.width, canvas.height, contrast);
   return canvas;
+}
+
+function buildTileOcrCanvas(img, srcX, srcY, srcW, srcH, contrast = true) {
+  const safeW = Math.max(1, srcW);
+  const safeH = Math.max(1, srcH);
+  const maxSrcDim = Math.max(safeW, safeH);
+  const targetLong = Math.min(1600, Math.max(1100, Math.round(maxSrcDim * 1.6)));
+  let ocrScale = Math.min(2.4, targetLong / maxSrcDim);
+  const maxPixels = 2400000;
+  if (safeW * ocrScale * safeH * ocrScale > maxPixels) {
+    ocrScale = Math.sqrt(maxPixels / (safeW * safeH));
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(safeW * ocrScale));
+  canvas.height = Math.max(1, Math.round(safeH * ocrScale));
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, srcX, srcY, safeW, safeH, 0, 0, canvas.width, canvas.height);
+  applyAdaptiveMapFilter(ctx, canvas.width, canvas.height, contrast);
+  return { canvas, width: canvas.width, height: canvas.height };
 }
 
 function extractLabelsFromBlocks(blocks, invScale) {
@@ -356,26 +380,43 @@ function normLabelText(s) {
     .replace(/[^a-z0-9]/g, '');
 }
 
-function buildDenseScanTiles(img, refW, refH) {
-  const aspect = refW / Math.max(1, refH);
-  let cols = 2;
-  let rows = 2;
-  if (aspect <= 1 / 1.45) {
+export function computeDenseTileGrid(natW, natH) {
+  const w = Math.max(1, Number(natW) || 1);
+  const h = Math.max(1, Number(natH) || 1);
+  const aspect = w / h;
+  const maxNat = Math.max(w, h);
+  let cols = 3;
+  let rows = 3;
+
+  if (aspect <= 1 / 2.2) {
     cols = 2;
-    rows = 3;
-  } else if (aspect >= 1.45) {
-    cols = 3;
+    rows = Math.min(6, Math.max(4, Math.round(h / Math.max(1, w * 0.52))));
+  } else if (aspect <= 1 / 1.35) {
+    cols = maxNat >= 1900 ? 3 : 2;
+    rows = 4;
+  } else if (aspect >= 2.2) {
+    cols = Math.min(6, Math.max(4, Math.round(w / Math.max(1, h * 0.52))));
     rows = 2;
+  } else if (aspect >= 1.35) {
+    cols = 4;
+    rows = maxNat >= 1900 ? 3 : 2;
   }
 
-  const overlap = 0.16;
-  const stepX = refW / cols;
-  const stepY = refH / rows;
+  return { cols, rows };
+}
+
+function buildDenseScanTiles(img, refW, refH) {
   const natW = img.naturalWidth || refW;
   const natH = img.naturalHeight || refH;
+  const { cols, rows } = computeDenseTileGrid(natW, natH);
+
+  const overlap = 0.18;
+  const stepX = refW / cols;
+  const stepY = refH / rows;
   const scaleX = natW / Math.max(1, refW);
   const scaleY = natH / Math.max(1, refH);
   const maxTileDim = 1024;
+  const maxDataUrlLen = 340000;
 
   const tiles = [];
   for (let r = 0; r < rows; r++) {
@@ -392,34 +433,37 @@ function buildDenseScanTiles(img, refW, refH) {
       const w = Math.max(1, x1 - x0);
       const h = Math.max(1, y1 - y0);
 
-      const outScale = Math.min(1, maxTileDim / Math.max(w, h));
+      const srcX = Math.max(0, Math.min(natW - 1, x0 * scaleX));
+      const srcY = Math.max(0, Math.min(natH - 1, y0 * scaleY));
+      const srcW = Math.max(1, Math.min(natW - srcX, w * scaleX));
+      const srcH = Math.max(1, Math.min(natH - srcY, h * scaleY));
+
+      // Dimensionar el lienzo según píxeles NATIVOS del recorte (no refW/refH ya reducidos)
+      const outScale = Math.min(1, maxTileDim / Math.max(1, srcW, srcH));
       const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(w * outScale));
-      canvas.height = Math.max(1, Math.round(h * outScale));
+      canvas.width = Math.max(1, Math.round(srcW * outScale));
+      canvas.height = Math.max(1, Math.round(srcH * outScale));
       const ctx = canvas.getContext('2d');
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(
-        img,
-        x0 * scaleX,
-        y0 * scaleY,
-        w * scaleX,
-        h * scaleY,
-        0,
-        0,
-        canvas.width,
-        canvas.height
-      );
-      const imageDataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      ctx.drawImage(img, srcX, srcY, srcW, srcH, 0, 0, canvas.width, canvas.height);
 
-      tiles.push({ x0, y0, w, h, imageDataUrl });
+      let imageDataUrl = canvas.toDataURL('image/jpeg', 0.84);
+      if (imageDataUrl.length > maxDataUrlLen) {
+        imageDataUrl = canvas.toDataURL('image/jpeg', 0.74);
+      }
+      if (imageDataUrl.length > maxDataUrlLen) {
+        imageDataUrl = canvas.toDataURL('image/jpeg', 0.65);
+      }
+
+      tiles.push({ x0, y0, w, h, srcX, srcY, srcW, srcH, imageDataUrl });
     }
   }
   return tiles;
 }
 
 export function mergeTileDetections(detections, _ocrLabels, refW) {
-  const sameTextDist = Math.max(55, refW * 0.055);
+  const sameTextDist = Math.max(36, refW * 0.038);
   const items = (detections || [])
     .filter((d) => d && d.t && Array.isArray(d.c) && d.c.length >= 3)
     .map((d) => ({
@@ -427,13 +471,18 @@ export function mergeTileDetections(detections, _ocrLabels, refW) {
       c: d.c,
       type: d.type === 'poly' ? 'poly' : 'rect',
       manual: false,
+      anchored: Boolean(d.anchored),
       edgeMargin: typeof d.edgeMargin === 'number' ? d.edgeMargin : 9999,
       box: getLabelBox(d.c),
       norm: normLabelText(d.t)
     }));
 
-  // Priorizar cajas completas alejadas del borde de corte y textos más largos
+  // Priorizar cajas no cortadas, luego ancladas a OCR, luego más alejadas del borde y textos más largos
   items.sort((a, b) => {
+    const aClipped = a.edgeMargin < 10 ? 1 : 0;
+    const bClipped = b.edgeMargin < 10 ? 1 : 0;
+    if (aClipped !== bClipped) return aClipped - bClipped;
+    if (a.anchored !== b.anchored) return a.anchored ? -1 : 1;
     if (Math.abs(b.edgeMargin - a.edgeMargin) > 8) return b.edgeMargin - a.edgeMargin;
     return b.norm.length - a.norm.length;
   });
@@ -446,20 +495,22 @@ export function mergeTileDetections(detections, _ocrLabels, refW) {
       const iou = getBoxIoU(cand.box, ex.box);
       const cont = getBoxContainment(cand.box, ex.box);
       const dist = Math.hypot(cand.box.cx - ex.box.cx, cand.box.cy - ex.box.cy);
-      const sameOrPrefix =
-        cand.norm === ex.norm ||
-        (Math.min(cand.norm.length, ex.norm.length) >= 3 &&
-          (cand.norm.includes(ex.norm) || ex.norm.includes(cand.norm)));
+      const isExact = cand.norm === ex.norm;
+      const isSubstr =
+        !isExact &&
+        Math.min(cand.norm.length, ex.norm.length) >= 3 &&
+        (cand.norm.includes(ex.norm) || ex.norm.includes(cand.norm));
 
-      if (sameOrPrefix && (dist < sameTextDist || iou >= 0.15 || cont >= 0.35)) {
+      if (isExact && (dist < sameTextDist || iou >= 0.15 || cont >= 0.35)) {
         isDup = true;
         break;
       }
-      if (iou >= 0.45 && sameOrPrefix) {
+      // Subcadenas (ej. "Gaba" vs "Gabaón", "Dan" vs "Jordán") solo son duplicado si se solapan físicamente
+      if (isSubstr && (iou >= 0.22 || cont >= 0.55)) {
         isDup = true;
         break;
       }
-      if (iou >= 0.25 && cont >= 0.55 && Math.abs(cand.box.cy - ex.box.cy) < 12) {
+      if (iou >= 0.45 && cont >= 0.7 && Math.abs(cand.box.cy - ex.box.cy) < 10) {
         isDup = true;
         break;
       }
@@ -467,21 +518,173 @@ export function mergeTileDetections(detections, _ocrLabels, refW) {
     if (!isDup) kept.push(cand);
   }
 
-  return kept.map(({ t, c, type, manual }) => ({ t, c, type, manual }));
+  return kept.map(({ t, c, type, manual, anchored }) => ({ t, c, type, manual, anchored }));
 }
 
-async function runTiledVisionScan(img, refW, refH, token, onProgress, startPct = 20, endPct = 95) {
+function findCollidingUnanchoredIndices(labels, limit = 24) {
+  const boxes = labels.map((it) => getLabelBox(it.c));
+  const out = [];
+  for (let i = 0; i < labels.length; i++) {
+    if (labels[i].anchored) continue;
+    const nt = normLabelText(labels[i].t);
+    let collides = false;
+    for (let j = 0; j < labels.length; j++) {
+      if (i === j || normLabelText(labels[j].t) === nt) continue;
+      if (getBoxContainment(boxes[i], boxes[j]) >= 0.4 || getBoxIoU(boxes[i], boxes[j]) >= 0.2) {
+        collides = true;
+        break;
+      }
+    }
+    if (collides) {
+      out.push(i);
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
+}
+
+async function applyCropRefinements(img, labels, refineIndices, refW, refH, token) {
+  if (!Array.isArray(refineIndices) || refineIndices.length === 0 || !labels.length) return;
+  const crops = buildRefinementCrops(img, labels, refineIndices, refW, refH);
+  if (crops.length === 0) return;
+
+  const cropRes = await fetch('/api/scan-refine-crops', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    },
+    body: JSON.stringify({
+      width: refW,
+      height: refH,
+      crops
+    })
+  });
+  if (!cropRes.ok) return;
+
+  const cropData = await cropRes.json();
+  const refineSet = new Set(refineIndices);
+
+  for (const upd of cropData.updates || []) {
+    if (!upd || !Number.isInteger(upd.idx) || !labels[upd.idx] || !Array.isArray(upd.c)) {
+      continue;
+    }
+    const target = labels[upd.idx];
+    const targetNorm = normLabelText(target.t);
+    const oldBox = getLabelBox(target.c);
+    const newBox = getLabelBox(upd.c);
+    const newArea = newBox.w * newBox.h;
+
+    let blocksAnchored = false;
+    for (let j = 0; j < labels.length; j++) {
+      if (j === upd.idx || refineSet.has(j)) continue;
+      if (normLabelText(labels[j].t) === targetNorm) continue;
+      const anchorBox = getLabelBox(labels[j].c);
+      const anchorArea = anchorBox.w * anchorBox.h;
+      const ratio = Math.max(newArea, anchorArea) / Math.max(1, Math.min(newArea, anchorArea));
+      if (ratio >= 2.5) continue;
+      const newCont = getBoxContainment(newBox, anchorBox);
+      const oldCont = getBoxContainment(oldBox, anchorBox);
+      if (newCont >= 0.78 && oldCont < 0.78) {
+        blocksAnchored = true;
+        break;
+      }
+    }
+
+    if (!blocksAnchored) {
+      labels[upd.idx] = {
+        ...target,
+        c: upd.c,
+        type: upd.type === 'poly' ? 'poly' : 'rect'
+      };
+    }
+  }
+}
+
+async function runTiledVisionScan(
+  img,
+  refW,
+  refH,
+  token,
+  onProgress,
+  startPct = 20,
+  endPct = 95,
+  { contrast = true } = {}
+) {
   const tiles = buildDenseScanTiles(img, refW, refH);
+  const span = endPct - startPct;
+  const ocrEndPct = startPct + Math.round(span * 0.3);
+  const visionEndPct = endPct - Math.round(span * 0.08);
+
+  // Paso B: OCR adaptativo local por cuadrante (reutilizando un solo worker de Tesseract)
+  const tileOcrLists = tiles.map(() => []);
+  let ocrWorker = null;
+  try {
+    onProgress?.(`Preparando lector de texto para ${tiles.length} zonas...`, startPct);
+    ocrWorker = await createWorker('spa', 1);
+    await ocrWorker.setParameters({
+      tessedit_pageseg_mode: '11',
+      preserve_interword_spaces: '1'
+    });
+
+    for (let i = 0; i < tiles.length; i++) {
+      const tile = tiles[i];
+      const pct = startPct + Math.round(((i + 1) / tiles.length) * (ocrEndPct - startPct));
+      onProgress?.(`Leyendo texto base en zonas (${i + 1}/${tiles.length})...`, pct);
+      try {
+        const { canvas, width: cw, height: ch } = buildTileOcrCanvas(
+          img,
+          tile.srcX,
+          tile.srcY,
+          tile.srcW,
+          tile.srcH,
+          contrast
+        );
+        const scaleToTileX = tile.w / Math.max(1, cw);
+        const scaleToTileY = tile.h / Math.max(1, ch);
+        const res = await ocrWorker.recognize(canvas, {}, { blocks: true });
+        tileOcrLists[i] = dedupeLabels(
+          extractLabelsFromBlocks(res?.data?.blocks, 1).map((item) => ({
+            ...item,
+            c: item.c.map((p) => [
+              Math.round(p[0] * scaleToTileX),
+              Math.round(p[1] * scaleToTileY)
+            ])
+          }))
+        );
+      } catch (tileErr) {
+        console.warn(`No se pudo ejecutar OCR en zona ${i + 1}:`, tileErr);
+      }
+    }
+  } catch (err) {
+    console.warn('OCR local por zonas no disponible; continuando solo con visión:', err);
+  } finally {
+    if (ocrWorker) {
+      try {
+        await ocrWorker.terminate();
+      } catch {
+        // ignorar errores de cierre
+      }
+    }
+  }
+
+  // Paso C: Visión Gemma 4 + fusión OCR por lotes de 3 zonas
   const batchSize = 3;
   const allDetections = [];
-
   for (let i = 0; i < tiles.length; i += batchSize) {
-    const batch = tiles.slice(i, i + batchSize);
-    const doneBefore = i;
-    const pct = startPct + Math.round(((doneBefore + batch.length) / tiles.length) * (endPct - startPct));
+    const batch = tiles.slice(i, i + batchSize).map((tile, offset) => ({
+      x0: tile.x0,
+      y0: tile.y0,
+      w: tile.w,
+      h: tile.h,
+      imageDataUrl: tile.imageDataUrl,
+      ocrLabels: tileOcrLists[i + offset] || []
+    }));
+    const done = Math.min(tiles.length, i + batch.length);
+    const pct = ocrEndPct + Math.round((done / tiles.length) * (visionEndPct - ocrEndPct));
     onProgress?.(
-      `Escaneando zonas en alta nitidez (${Math.min(tiles.length, doneBefore + batch.length)}/${tiles.length})...`,
-      Math.min(endPct, pct)
+      `Escaneando zonas en alta nitidez (${done}/${tiles.length})...`,
+      Math.min(visionEndPct, pct)
     );
     const res = await fetch('/api/scan-tiles', {
       method: 'POST',
@@ -504,12 +707,26 @@ async function runTiledVisionScan(img, refW, refH, token, onProgress, startPct =
     }
   }
 
-  return mergeTileDetections(allDetections, [], refW);
+  // Paso D: Fusión global entre zonas (priorizando cajas completas y ancladas a OCR)
+  const merged = mergeTileDetections(allDetections, [], refW);
+
+  // Paso E: Refinamiento de colisiones no ancladas en Stage 2
+  const collidingIndices = findCollidingUnanchoredIndices(merged, 24);
+  if (collidingIndices.length > 0) {
+    onProgress?.('Afinando etiquetas cercanas sin anclar...', Math.min(endPct, visionEndPct + 2));
+    try {
+      await applyCropRefinements(img, merged, collidingIndices, refW, refH, token);
+    } catch (err) {
+      console.warn('No se pudo afinar colisiones entre zonas, conservando resultado:', err);
+    }
+  }
+
+  return merged.map(({ t, c, type, manual }) => ({ t, c, type, manual }));
 }
 
 /**
  * Pipeline compartido de escaneo:
- * - Modo detallado (mapas altos/grandes o densos): escaneo por cuadrantes ampliados en /api/scan-tiles.
+ * - Modo detallado (mapas altos/grandes o densos): escaneo por cuadrantes en resolución nativa + OCR adaptativo por zona.
  * - Modo estándar: Tesseract.js (contraste adaptativo) + /api/scan-refine + /api/scan-refine-crops,
  *   con escalación automática a cuadrantes si la pasada general devuelve 0 cajas de visión.
  */
@@ -521,23 +738,33 @@ export async function runMapScanPipeline(
   const natW = img.naturalWidth || 1200;
   const natH = img.naturalHeight || 900;
   const maxRefDim = 1800;
-  const refScale = Math.min(1, maxRefDim / Math.max(natW, natH));
-  const refW = Math.max(1, Math.round(natW * refScale));
-  const refH = Math.max(1, Math.round(natH * refScale));
+  const maxDetailedRefDim = 3000;
+  const detailedScale = Math.min(1, maxDetailedRefDim / Math.max(natW, natH));
+  const detailedRefW = Math.max(1, Math.round(natW * detailedScale));
+  const detailedRefH = Math.max(1, Math.round(natH * detailedScale));
   const comp = compressImage(img, maxRefDim, 680000, 0.82);
   const token = await getCurrentIdToken();
 
-  // Modo detallado directo por cuadrantes en alta nitidez
+  // Modo detallado directo por cuadrantes en resolución nativa + OCR local por zona
   if (detailed) {
-    const labels = await runTiledVisionScan(img, comp.width, comp.height, token, onProgress, 18, 94);
+    const labels = await runTiledVisionScan(
+      img,
+      detailedRefW,
+      detailedRefH,
+      token,
+      onProgress,
+      18,
+      95,
+      { contrast }
+    );
     return {
-      width: comp.width,
-      height: comp.height,
+      width: detailedRefW,
+      height: detailedRefH,
       dataUrl: comp.dataUrl,
       mimeType: comp.mimeType,
       labels,
       missingLabels: [],
-      engine: 'gemma-4-tiles'
+      engine: 'gemma-4-tiles-ocr'
     };
   }
 
@@ -616,7 +843,7 @@ export async function runMapScanPipeline(
 
   // Escalación automática: si la pasada general devolvió 0 cajas de visión,
   // reintentar por cuadrantes en alta nitidez (resuelve mapas densos o muy alargados).
-  if ((refined.visionCount ?? 0) === 0 && refW > 0 && refH > 0) {
+  if ((refined.visionCount ?? 0) === 0 && detailedRefW > 0 && detailedRefH > 0) {
     onProgress?.(
       'Mapa muy denso detectado: escaneando por cuadrantes en alta nitidez...',
       74
@@ -624,22 +851,23 @@ export async function runMapScanPipeline(
     try {
       const tiledLabels = await runTiledVisionScan(
         img,
-        comp.width,
-        comp.height,
+        detailedRefW,
+        detailedRefH,
         token,
         onProgress,
         74,
-        96
+        96,
+        { contrast }
       );
       if (tiledLabels.length > 0) {
         return {
-          width: comp.width,
-          height: comp.height,
+          width: detailedRefW,
+          height: detailedRefH,
           dataUrl: comp.dataUrl,
           mimeType: comp.mimeType,
           labels: tiledLabels,
           missingLabels: [],
-          engine: 'gemma-4-tiles'
+          engine: 'gemma-4-tiles-ocr'
         };
       }
     } catch (err) {

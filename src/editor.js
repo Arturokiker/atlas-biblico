@@ -524,8 +524,11 @@ export function createEditor(
     img.style.height = `${natH}px`;
 
     // Ajustar coordenadas automáticamente si refW/refH difiere
-    if (workingMap.refW && workingMap.refW !== natW) {
-      const fx = natW / workingMap.refW;
+    if (
+      (workingMap.refW && workingMap.refW !== natW) ||
+      (workingMap.refH && workingMap.refH !== natH)
+    ) {
+      const fx = workingMap.refW ? natW / workingMap.refW : 1;
       const fy = workingMap.refH ? natH / workingMap.refH : fx;
       workingMap.data.forEach((s) => {
         s.c = s.c.map((p) => [Math.round(p[0] * fx), Math.round(p[1] * fy)]);
@@ -797,20 +800,33 @@ export function createEditor(
         const start = text.indexOf('[');
         const end = text.lastIndexOf(']');
         const parsed = JSON.parse(text.slice(start, end + 1));
-        const match = parsed.find((m) =>
+        let match = parsed.find((m) =>
           normalizar(m.img || '').includes(normalizar(workingMap.title).slice(0, 10))
         );
+        if (!match && Array.isArray(parsed) && parsed.length === 1) {
+          match = parsed[0];
+        }
         if (!match || !Array.isArray(match.data)) {
           toast?.('No se encontró este mapa dentro del archivo importado', 'error');
           return;
         }
+        const mRefW = Number(match.refW) || 0;
+        const mRefH = Number(match.refH) || 0;
+        const shouldScale =
+          mRefW > 0 && mRefH > 0 && natW > 0 && natH > 0 && (mRefW !== natW || mRefH !== natH);
+        const fx = shouldScale ? natW / mRefW : 1;
+        const fy = shouldScale ? natH / mRefH : 1;
         pushHistory();
         workingMap.data = match.data.map((it) => ({
           t: String(it.t || '').trim(),
-          c: (it.c || []).map((p) => [Math.round(p[0]), Math.round(p[1])]),
+          c: (it.c || []).map((p) => [Math.round(p[0] * fx), Math.round(p[1] * fy)]),
           type: it.type === 'rect' ? 'rect' : 'poly',
           manual: Boolean(it.manual)
         }));
+        if (shouldScale) {
+          workingMap.refW = natW;
+          workingMap.refH = natH;
+        }
         markDirty();
         render();
         toast?.(`Importadas ${workingMap.data.length} etiquetas (pulsa Guardar)`, 'ok');

@@ -134,7 +134,7 @@ function normText(s) {
     .replace(/[^a-z0-9]/g, '');
 }
 
-const VALID_2CHAR_PLACES = new Set(['ur', 'on', 'no', 'uz', 'ai']);
+const VALID_2CHAR_PLACES = new Set(['ur', 'on', 'no', 'uz', 'ai', 'ar']);
 
 function isLikelyNoise(text) {
   const s = (text || '').trim();
@@ -344,9 +344,12 @@ function parseVisionBoxes(resp, width, height) {
   return out;
 }
 
-function fuseVisionAndOcr(visionLabels, ocrLabels, width, height = 900) {
-  const exactMaxDist = Math.max(90, width * 0.085);
-  const simMaxDist = Math.max(48, width * 0.045);
+function fuseVisionAndOcr(visionLabels, ocrLabels, width, height = 900, options = {}) {
+  const isTile = Boolean(options.isTile);
+  const includeAnchored = Boolean(options.includeAnchored);
+
+  const exactMaxDist = isTile ? Math.max(45, width * 0.11) : Math.max(90, width * 0.085);
+  const simMaxDist = isTile ? Math.max(28, width * 0.065) : Math.max(48, width * 0.045);
 
   const ocrBoxes = ocrLabels.map((o) => getBox(o.c));
 
@@ -437,15 +440,17 @@ function fuseVisionAndOcr(visionLabels, ocrLabels, width, height = 900) {
   }
 
   // Paso 2: Conservar detecciones OCR de alta confianza no cubiertas por visión
-  const minDistOther = Math.max(26, width * 0.025);
-  const sameNameSkipDist = Math.max(95, width * 0.09);
-  const simNameSkipDist = Math.max(60, width * 0.055);
+  const minDistOther = isTile ? Math.max(14, width * 0.022) : Math.max(26, width * 0.025);
+  const sameNameSkipDist = isTile ? Math.max(45, width * 0.09) : Math.max(95, width * 0.09);
+  const simNameSkipDist = isTile ? Math.max(30, width * 0.06) : Math.max(60, width * 0.055);
+  const minOcrConf = isTile ? 68 : 62;
   for (let i = 0; i < ocrLabels.length; i++) {
     if (usedOcr.has(i)) continue;
     const o = ocrLabels[i];
-    if ((o.conf ?? 55) < 62 || isLikelyNoise(o.t)) continue;
-    const ob = getBox(o.c);
     const ot = normText(o.t);
+    if ((o.conf ?? 55) < minOcrConf || isLikelyNoise(o.t)) continue;
+    if (isTile && ot.length < 3 && !VALID_2CHAR_PLACES.has(ot)) continue;
+    const ob = getBox(o.c);
     let skip = false;
     for (const existing of fused) {
       const eb = getBox(existing.c);
@@ -468,7 +473,7 @@ function fuseVisionAndOcr(visionLabels, ocrLabels, width, height = 900) {
   }
 
   // Paso 3: Deduplicación inteligente por mismo nombre (prefiere cajas ancladas a OCR)
-  const dedupeDist = Math.max(85, width * 0.085);
+  const dedupeDist = isTile ? Math.max(42, width * 0.085) : Math.max(85, width * 0.085);
   const deduped = [];
   for (const item of fused) {
     const nb = getBox(item.c);
@@ -505,7 +510,9 @@ function fuseVisionAndOcr(visionLabels, ocrLabels, width, height = 900) {
   }
 
   const refineIndices = [...colliding, ...otherUnanchored];
-  const labels = deduped.map(({ t, c, type, manual }) => ({ t, c, type, manual }));
+  const labels = deduped.map(({ t, c, type, manual, anchored }) =>
+    includeAnchored ? { t, c, type, manual, anchored: Boolean(anchored) } : { t, c, type, manual }
+  );
   return { labels, refineIndices };
 }
 
@@ -522,8 +529,8 @@ async function handleScanRefine(request, env) {
     return jsonResponse({ error: 'Cuerpo JSON inválido' }, 400);
   }
 
-  const width = Math.max(100, Math.min(8000, Math.round(Number(body.width) || 1200)));
-  const height = Math.max(100, Math.min(8000, Math.round(Number(body.height) || 900)));
+  const width = Math.max(100, Math.min(16000, Math.round(Number(body.width) || 1200)));
+  const height = Math.max(100, Math.min(16000, Math.round(Number(body.height) || 900)));
   const rawLabels = Array.isArray(body.rawLabels) ? body.rawLabels.slice(0, 350) : [];
   const imageDataUrl = typeof body.imageDataUrl === 'string' ? body.imageDataUrl : '';
   const cleanedBase = deterministicClean(rawLabels);
@@ -757,8 +764,8 @@ async function handleScanRefineCrops(request, env) {
     return jsonResponse({ error: 'Cuerpo JSON inválido' }, 400);
   }
 
-  const width = Math.max(100, Math.min(8000, Math.round(Number(body.width) || 1200)));
-  const height = Math.max(100, Math.min(8000, Math.round(Number(body.height) || 900)));
+  const width = Math.max(100, Math.min(16000, Math.round(Number(body.width) || 1200)));
+  const height = Math.max(100, Math.min(16000, Math.round(Number(body.height) || 900)));
   const rawCrops = Array.isArray(body.crops) ? body.crops.slice(0, 4) : [];
 
   if (!env.AI || rawCrops.length === 0) {
@@ -926,12 +933,18 @@ async function handleScanTiles(request, env) {
     return jsonResponse({ error: 'Cuerpo JSON inválido' }, 400);
   }
 
-  const width = Math.max(100, Math.min(8000, Math.round(Number(body.width) || 1200)));
-  const height = Math.max(100, Math.min(8000, Math.round(Number(body.height) || 900)));
+  const width = Math.max(100, Math.min(16000, Math.round(Number(body.width) || 1200)));
+  const height = Math.max(100, Math.min(16000, Math.round(Number(body.height) || 900)));
   const rawTiles = Array.isArray(body.tiles) ? body.tiles.slice(0, 4) : [];
 
   if (!env.AI || rawTiles.length === 0) {
-    return jsonResponse({ detections: [], tileCount: 0, totalDetections: 0 });
+    return jsonResponse({
+      detections: [],
+      tileCount: 0,
+      totalDetections: 0,
+      anchoredTotal: 0,
+      truncatedTiles: 0
+    });
   }
 
   const validTiles = rawTiles
@@ -947,12 +960,21 @@ async function handleScanTiles(request, env) {
       const y0 = Math.max(0, Math.min(height - 1, Math.round(Number(tile.y0) || 0)));
       const w = Math.max(10, Math.min(width - x0, Math.round(Number(tile.w) || width)));
       const h = Math.max(10, Math.min(height - y0, Math.round(Number(tile.h) || height)));
-      return { x0, y0, w, h, imageDataUrl: tile.imageDataUrl };
+      const ocrLabels = deterministicClean(
+        Array.isArray(tile.ocrLabels) ? tile.ocrLabels.slice(0, 160) : []
+      );
+      return { x0, y0, w, h, imageDataUrl: tile.imageDataUrl, ocrLabels };
     })
     .filter(Boolean);
 
   if (validTiles.length === 0) {
-    return jsonResponse({ detections: [], tileCount: 0, totalDetections: 0 });
+    return jsonResponse({
+      detections: [],
+      tileCount: 0,
+      totalDetections: 0,
+      anchoredTotal: 0,
+      truncatedTiles: 0
+    });
   }
 
   const tilePrompt = `Detecta TODOS los nombres geográficos impresos visibles en este recorte ampliado de un mapa bíblico detallado en español: ciudades, pueblos, aldeas, ríos, arroyos, mares, lagos, valles, montes, desiertos, regiones y tribus.
@@ -984,8 +1006,22 @@ Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 100
           chat_template_kwargs: { enable_thinking: false }
         });
 
-        const parsed = parseVisionBoxes(resp, tile.w, tile.h);
-        if (parsed.length === 0) {
+        const finishReason = resp?.choices?.[0]?.finish_reason || null;
+        const truncated = finishReason === 'length';
+        if (truncated) {
+          console.log(
+            JSON.stringify({
+              level: 'warn',
+              msg: 'AI tile response truncated',
+              finishReason,
+              tileX0: tile.x0,
+              tileY0: tile.y0
+            })
+          );
+        }
+
+        const visionLabels = parseVisionBoxes(resp, tile.w, tile.h);
+        if (visionLabels.length === 0) {
           console.log(
             JSON.stringify({
               level: 'warn',
@@ -994,7 +1030,36 @@ Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 100
             })
           );
         }
-        return parsed.map((item) => {
+
+        let fusedTile = [];
+        if (visionLabels.length > 0 && tile.ocrLabels.length > 0) {
+          const fusedRes = fuseVisionAndOcr(visionLabels, tile.ocrLabels, tile.w, tile.h, {
+            isTile: true,
+            includeAnchored: true
+          });
+          fusedTile = fusedRes.labels;
+        } else if (visionLabels.length > 0) {
+          fusedTile = visionLabels.map((item) => ({ ...item, anchored: false }));
+        } else if (tile.ocrLabels.length > 0) {
+          fusedTile = tile.ocrLabels
+            .filter((o) => {
+              const ot = normText(o.t);
+              return (
+                (o.conf ?? 55) >= 68 &&
+                !isLikelyNoise(o.t) &&
+                (ot.length >= 3 || VALID_2CHAR_PLACES.has(ot))
+              );
+            })
+            .map(({ t, c, type }) => ({
+              t,
+              c,
+              type: type || 'rect',
+              manual: false,
+              anchored: true
+            }));
+        }
+
+        const mapped = fusedTile.map((item) => {
           const b = getBox(item.c);
           const margins = [];
           if (tile.x0 > 0) margins.push(b.minX);
@@ -1010,11 +1075,20 @@ Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 100
           return {
             t: item.t,
             c: translated,
-            type: 'rect',
+            type: item.type || 'rect',
             manual: false,
-            edgeMargin
+            edgeMargin,
+            anchored: Boolean(item.anchored)
           };
         });
+
+        return {
+          detections: mapped,
+          visionCount: visionLabels.length,
+          ocrCount: tile.ocrLabels.length,
+          anchoredCount: mapped.filter((d) => d.anchored).length,
+          truncated
+        };
       } catch (err) {
         console.log(
           JSON.stringify({
@@ -1023,25 +1097,42 @@ Devuelve ÚNICAMENTE un arreglo JSON compacto con coordenadas enteras de 0 a 100
             error: String(err)
           })
         );
-        return [];
+        return {
+          detections: [],
+          visionCount: 0,
+          ocrCount: tile.ocrLabels.length,
+          anchoredCount: 0,
+          truncated: false
+        };
       }
     })
   );
 
-  const detections = results.flat();
+  const detections = results.flatMap((r) => r.detections);
+  const visionTotal = results.reduce((sum, r) => sum + r.visionCount, 0);
+  const ocrTotal = results.reduce((sum, r) => sum + r.ocrCount, 0);
+  const anchoredTotal = results.reduce((sum, r) => sum + r.anchoredCount, 0);
+  const truncatedTiles = results.reduce((sum, r) => sum + (r.truncated ? 1 : 0), 0);
+
   console.log(
     JSON.stringify({
       level: 'info',
       msg: 'scan-tiles result',
       tileCount: validTiles.length,
-      totalDetections: detections.length
+      totalDetections: detections.length,
+      visionTotal,
+      ocrTotal,
+      anchoredTotal,
+      truncatedTiles
     })
   );
 
   return jsonResponse({
     detections,
     tileCount: validTiles.length,
-    totalDetections: detections.length
+    totalDetections: detections.length,
+    anchoredTotal,
+    truncatedTiles
   });
 }
 
