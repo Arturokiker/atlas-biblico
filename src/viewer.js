@@ -11,9 +11,13 @@ import {
   autoAlignTwoMaps,
   buildRegionalModernGrid,
   clearOverlayAlignment,
+  composeAffine,
+  decomposeAffine,
+  fitThreePointAffine,
   fitTwoPointSimilarity,
   inverseTransformPoint,
   loadSavedOverlayAlignment,
+  normalizeTransform,
   pivotTransform,
   renderModernTilesToCanvas,
   saveOverlayAlignment,
@@ -30,7 +34,7 @@ function escapeHtml(s) {
 
 export function createViewer(
   container,
-  { getMaps, onOpenInEditor, onOpenLocalImages, onLocalImagesChanged, toast }
+  { getMaps, onOpenInEditor, onOpenLocalImages, onLocalImagesChanged, onRenameMap, toast }
 ) {
   let state = {
     query: '',
@@ -69,10 +73,13 @@ export function createViewer(
       splitFrac: 0.5,
       blend: 'normal', // 'normal' | 'multiply' | 'difference'
       moveLayer: false,
+      lockScale: true,
+      a: 1,
+      b: 0,
+      c: 0,
+      d: 1,
       tx: 0,
       ty: 0,
-      scale: 1,
-      rotDeg: 0,
       mediaW: 0,
       mediaH: 0,
       grid: null,
@@ -82,6 +89,7 @@ export function createViewer(
     },
     calib: {
       active: false,
+      targetPts: 2,
       step: 0,
       basePts: [],
       srcPts: [],
@@ -121,6 +129,7 @@ export function createViewer(
         <div class="stage-toolbar">
           <div class="stage-title-group">
             <h2 class="stage-title" id="v-stage-title">Selecciona un mapa</h2>
+            <button type="button" class="btn-icon" id="v-btn-rename-map" title="Cambiar nombre del mapa" style="width:28px;height:28px;font-size:0.82rem;flex-shrink:0;">✎</button>
           </div>
           <div class="stage-controls">
             <div class="match-nav" id="v-match-nav" style="display:none;">
@@ -239,16 +248,26 @@ export function createViewer(
 
               <div class="compare-actions">
                 <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-auto" title="Auto-alinear por nombres bíblicos">✨ Auto</button>
-                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-calib" title="Calibrar haciendo clic en 2 puntos en común">📍 2 pts</button>
+                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-calib" title="Calibrar haciendo clic en 2 puntos (proporcional)">📍 2 pts</button>
+                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-calib3" title="Calibrar con 3 puntos (ajusta ancho, alto e inclinación)">📐 3 pts</button>
                 <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-move" title="Arrastrar la capa superpuesta">✋ Mover</button>
-                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-fine-toggle" title="Ajuste fino de escala, rotación y posición">⚙ Fino</button>
+                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-fine-toggle" title="Ajuste fino de escala X/Y, rotación y posición">⚙ Fino</button>
               </div>
 
               <div id="v-cmp-fine-box" class="compare-fine-box" style="display:none;">
+                <label class="stitch-check" style="font-size:0.74rem;">
+                  <input type="checkbox" id="v-cmp-lock-scale" checked>
+                  🔒 Proporcional (Escala X e Y juntas)
+                </label>
                 <div class="compare-fine-row">
-                  <span>Escala</span>
-                  <input type="range" id="v-cmp-scale" min="15" max="400" step="0.5" value="100">
-                  <span id="v-cmp-scale-val" class="compare-val">100%</span>
+                  <span>Escala X</span>
+                  <input type="range" id="v-cmp-scale-x" min="15" max="400" step="0.5" value="100">
+                  <span id="v-cmp-scale-x-val" class="compare-val">100%</span>
+                </div>
+                <div class="compare-fine-row">
+                  <span>Escala Y</span>
+                  <input type="range" id="v-cmp-scale-y" min="15" max="400" step="0.5" value="100">
+                  <span id="v-cmp-scale-y-val" class="compare-val">100%</span>
                 </div>
                 <div class="compare-fine-row">
                   <span>Rotación</span>
@@ -280,6 +299,7 @@ export function createViewer(
   const sidebarScroll = container.querySelector('#v-sidebar-scroll');
   const stageEl = container.querySelector('#v-stage');
   const stageTitle = container.querySelector('#v-stage-title');
+  const btnRenameMap = container.querySelector('#v-btn-rename-map');
   const matchNav = container.querySelector('#v-match-nav');
   const matchCounter = container.querySelector('#v-match-counter');
   const btnPrev = container.querySelector('#v-prev-match');
@@ -336,11 +356,15 @@ export function createViewer(
   const cmpBlendSel = container.querySelector('#v-cmp-blend');
   const cmpAutoBtn = container.querySelector('#v-cmp-auto');
   const cmpCalibBtn = container.querySelector('#v-cmp-calib');
+  const cmpCalib3Btn = container.querySelector('#v-cmp-calib3');
   const cmpMoveBtn = container.querySelector('#v-cmp-move');
   const cmpFineToggleBtn = container.querySelector('#v-cmp-fine-toggle');
   const cmpFineBox = container.querySelector('#v-cmp-fine-box');
-  const cmpScaleInput = container.querySelector('#v-cmp-scale');
-  const cmpScaleVal = container.querySelector('#v-cmp-scale-val');
+  const cmpLockScaleChk = container.querySelector('#v-cmp-lock-scale');
+  const cmpScaleXInput = container.querySelector('#v-cmp-scale-x');
+  const cmpScaleXVal = container.querySelector('#v-cmp-scale-x-val');
+  const cmpScaleYInput = container.querySelector('#v-cmp-scale-y');
+  const cmpScaleYVal = container.querySelector('#v-cmp-scale-y-val');
   const cmpRotInput = container.querySelector('#v-cmp-rot');
   const cmpRotVal = container.querySelector('#v-cmp-rot-val');
   const cmpTxInput = container.querySelector('#v-cmp-tx');
@@ -391,25 +415,53 @@ export function createViewer(
     cmpStatusEl.classList.toggle('warn', kind === 'warn');
   }
 
+  function getOverlayMatrix() {
+    return {
+      a: state.overlay.a,
+      b: state.overlay.b,
+      c: state.overlay.c,
+      d: state.overlay.d,
+      tx: state.overlay.tx,
+      ty: state.overlay.ty
+    };
+  }
+
+  function setOverlayMatrix(m) {
+    const n = normalizeTransform(m);
+    state.overlay.a = n.a;
+    state.overlay.b = n.b;
+    state.overlay.c = n.c;
+    state.overlay.d = n.d;
+    state.overlay.tx = n.tx;
+    state.overlay.ty = n.ty;
+  }
+
   function syncFineInputs() {
-    const ov = state.overlay;
-    cmpScaleInput.value = String(Math.round(Math.max(15, Math.min(400, ov.scale * 100)) * 2) / 2);
-    cmpScaleVal.textContent = `${Math.round(ov.scale * 100)}%`;
-    cmpRotInput.value = String(Math.round(Math.max(-45, Math.min(45, ov.rotDeg)) * 5) / 5);
-    cmpRotVal.textContent = `${ov.rotDeg.toFixed(1).replace(/\.0$/, '')}°`;
-    cmpTxInput.value = String(Math.round(ov.tx));
-    cmpTyInput.value = String(Math.round(ov.ty));
+    const dec = decomposeAffine(getOverlayMatrix());
+    cmpScaleXInput.value = String(Math.round(Math.max(15, Math.min(400, dec.scaleX * 100)) * 2) / 2);
+    cmpScaleXVal.textContent = `${Math.round(dec.scaleX * 100)}%`;
+    cmpScaleYInput.value = String(Math.round(Math.max(15, Math.min(400, dec.scaleY * 100)) * 2) / 2);
+    cmpScaleYVal.textContent = `${Math.round(dec.scaleY * 100)}%`;
+    cmpRotInput.value = String(Math.round(Math.max(-45, Math.min(45, dec.rotDeg)) * 5) / 5);
+    cmpRotVal.textContent = `${dec.rotDeg.toFixed(1).replace(/\.0$/, '')}°`;
+    cmpTxInput.value = String(Math.round(dec.tx));
+    cmpTyInput.value = String(Math.round(dec.ty));
   }
 
   function saveCurrentAlignment() {
     const map = getActiveMap();
     if (!map || !state.overlay.ready) return;
     const ov = state.overlay;
+    const dec = decomposeAffine(getOverlayMatrix());
     const payload = {
+      a: ov.a,
+      b: ov.b,
+      c: ov.c,
+      d: ov.d,
       tx: ov.tx,
       ty: ov.ty,
-      scale: ov.scale,
-      rotDeg: ov.rotDeg
+      scale: (dec.scaleX + dec.scaleY) / 2,
+      rotDeg: dec.rotDeg
     };
     if (ov.source === 'modern' && ov.grid) payload.grid = ov.grid;
     saveOverlayAlignment(map.id, getOverlayKey(), payload);
@@ -426,13 +478,15 @@ export function createViewer(
 
     viewportEl.classList.add('calib-active');
     calibBannerEl.style.display = 'flex';
-    const messages = [
-      'Paso 1/4: Haz clic en el 1.er lugar en el mapa BASE (ej. Jerusalén)',
-      'Paso 2/4: Haz clic en el 2.º lugar en el mapa BASE (ej. Dan o Hebrón)',
-      'Paso 3/4: Haz clic en ese MISMO 1.er lugar en la capa SUPERPUESTA',
-      'Paso 4/4: Haz clic en ese MISMO 2.º lugar en la capa SUPERPUESTA'
-    ];
-    calibTextEl.textContent = messages[state.calib.step] || messages[0];
+    const nPts = state.calib.targetPts || 2;
+    const totalSteps = nPts * 2;
+    const s = state.calib.step;
+    if (s < nPts) {
+      calibTextEl.textContent = `Paso ${s + 1}/${totalSteps}: Haz clic en el punto ${s + 1} en el mapa BASE`;
+    } else {
+      const idx = s - nPts + 1;
+      calibTextEl.textContent = `Paso ${s + 1}/${totalSteps}: Haz clic en ese MISMO punto ${idx} en la capa SUPERPUESTA`;
+    }
 
     const inv = Math.max(0.45, Math.min(2.6, 1 / state.view.scale));
     const r = 10 * inv;
@@ -447,12 +501,7 @@ export function createViewer(
       );
     });
 
-    const curT = {
-      tx: state.overlay.tx,
-      ty: state.overlay.ty,
-      scale: state.overlay.scale,
-      rotDeg: state.overlay.rotDeg
-    };
+    const curT = getOverlayMatrix();
     state.calib.srcPts.forEach((pt, idx) => {
       const bp = transformPoint(pt.x, pt.y, curT);
       parts.push(
@@ -505,10 +554,12 @@ export function createViewer(
     cmpFineBox.style.display = ov.fineOpen ? 'flex' : 'none';
     cmpFineToggleBtn.classList.toggle('active', ov.fineOpen);
     cmpMoveBtn.classList.toggle('active', ov.moveLayer);
-    cmpCalibBtn.classList.toggle('active', state.calib.active);
+    cmpCalibBtn.classList.toggle('active', state.calib.active && state.calib.targetPts === 2);
+    cmpCalib3Btn?.classList.toggle('active', state.calib.active && state.calib.targetPts === 3);
     viewportEl.classList.toggle('move-overlay-active', ov.open && ov.moveLayer && !state.calib.active);
 
-    const hideDuringBaseCalib = state.calib.active && state.calib.step < 2;
+    const nPts = state.calib.targetPts || 2;
+    const hideDuringBaseCalib = state.calib.active && state.calib.step < nPts;
     overlayLayerEl.style.display = active && !hideDuringBaseCalib ? 'block' : 'none';
 
     const showCurtain = active && !state.calib.active && ov.mode === 'curtain';
@@ -521,7 +572,7 @@ export function createViewer(
     }
 
     const effOpacity = state.calib.active
-      ? state.calib.step < 2
+      ? state.calib.step < nPts
         ? 0
         : 1
       : ov.mode === 'curtain'
@@ -529,7 +580,7 @@ export function createViewer(
         : ov.opacity;
     overlayLayerEl.style.opacity = String(effOpacity);
     overlayLayerEl.style.mixBlendMode = ov.blend || 'normal';
-    overlayTransformEl.style.transform = `translate(${ov.tx}px, ${ov.ty}px) rotate(${ov.rotDeg}deg) scale(${ov.scale})`;
+    overlayTransformEl.style.transform = `matrix(${ov.a}, ${ov.b}, ${ov.c}, ${ov.d}, ${ov.tx}, ${ov.ty})`;
 
     if (showCurtain) {
       const vw = viewportEl.clientWidth || 1;
@@ -542,7 +593,8 @@ export function createViewer(
       overlayLayerEl.style.clipPath = '';
     }
 
-    const effTagInv = Math.max(0.3, Math.min(2.6, 1 / (state.view.scale * Math.max(0.1, ov.scale))));
+    const detScale = Math.sqrt(Math.max(0.01, Math.abs(ov.a * ov.d - ov.b * ov.c)));
+    const effTagInv = Math.max(0.3, Math.min(2.6, 1 / (state.view.scale * Math.max(0.1, detScale))));
     overlayLabelsEl.querySelectorAll('.viewer-tag').forEach((el) => {
       el.style.transform = `translate(-50%, -125%) scale(${effTagInv})`;
     });
@@ -570,7 +622,7 @@ export function createViewer(
     updateOverlayVisuals();
   }
 
-  function startCalibration() {
+  function startCalibration(targetPts = 2) {
     if (!state.overlay.open || !state.overlay.ready) {
       toast?.('Primero carga la capa que deseas superponer', 'info');
       return;
@@ -578,6 +630,7 @@ export function createViewer(
     state.overlay.moveLayer = false;
     state.calib = {
       active: true,
+      targetPts: targetPts === 3 ? 3 : 2,
       step: 0,
       basePts: [],
       srcPts: [],
@@ -599,44 +652,55 @@ export function createViewer(
 
   function handleCalibrationClick(clientX, clientY) {
     const bp = screenToBasePoint(clientX, clientY);
-    if (state.calib.step < 2) {
+    const nPts = state.calib.targetPts || 2;
+    if (state.calib.step < nPts) {
       state.calib.basePts.push(bp);
       state.calib.step += 1;
       updateOverlayVisuals();
       return;
     }
 
-    const srcPt = inverseTransformPoint(bp.x, bp.y, {
-      tx: state.overlay.tx,
-      ty: state.overlay.ty,
-      scale: state.overlay.scale,
-      rotDeg: state.overlay.rotDeg
-    });
+    const srcPt = inverseTransformPoint(bp.x, bp.y, getOverlayMatrix());
     state.calib.srcPts.push(srcPt);
     state.calib.step += 1;
 
-    if (state.calib.step >= 4) {
-      const fit = fitTwoPointSimilarity(
-        state.calib.srcPts[0],
-        state.calib.srcPts[1],
-        state.calib.basePts[0],
-        state.calib.basePts[1]
-      );
+    if (state.calib.step >= nPts * 2) {
+      const fit =
+        nPts === 3
+          ? fitThreePointAffine(
+              state.calib.srcPts[0],
+              state.calib.srcPts[1],
+              state.calib.srcPts[2],
+              state.calib.basePts[0],
+              state.calib.basePts[1],
+              state.calib.basePts[2]
+            )
+          : fitTwoPointSimilarity(
+              state.calib.srcPts[0],
+              state.calib.srcPts[1],
+              state.calib.basePts[0],
+              state.calib.basePts[1]
+            );
       state.calib.active = false;
       state.calib.step = 0;
       state.overlay.mode = state.calib.prevMode;
       state.overlay.opacity = state.calib.prevOpacity;
       if (fit) {
-        state.overlay.tx = fit.tx;
-        state.overlay.ty = fit.ty;
-        state.overlay.scale = fit.scale;
-        state.overlay.rotDeg = fit.rotDeg;
+        setOverlayMatrix(fit);
         syncFineInputs();
         saveCurrentAlignment();
-        setCmpStatus('✓ Calibración de 2 puntos aplicada y guardada.', 'ok');
+        setCmpStatus(
+          `✓ Calibración de ${nPts} puntos (${nPts === 3 ? 'afín' : 'proporcional'}) aplicada y guardada.`,
+          'ok'
+        );
         toast?.('Capas calibradas con éxito', 'ok');
       } else {
-        toast?.('Puntos demasiado cercanos; intenta elegir 2 lugares más separados', 'error');
+        toast?.(
+          nPts === 3
+            ? 'Los 3 puntos están casi en línea; elige 3 lugares formando un triángulo amplio'
+            : 'Puntos demasiado cercanos; intenta elegir 2 lugares más separados',
+          'error'
+        );
       }
       state.calib.basePts = [];
       state.calib.srcPts = [];
@@ -662,10 +726,15 @@ export function createViewer(
 
   function centerFitLocalOverlay(w, h) {
     const scale = Math.min(state.natW / Math.max(1, w), state.natH / Math.max(1, h));
-    state.overlay.scale = scale;
-    state.overlay.rotDeg = 0;
-    state.overlay.tx = (state.natW - w * scale) / 2;
-    state.overlay.ty = (state.natH - h * scale) / 2;
+    setOverlayMatrix(
+      composeAffine({
+        scaleX: scale,
+        scaleY: scale,
+        rotDeg: 0,
+        tx: (state.natW - w * scale) / 2,
+        ty: (state.natH - h * scale) / 2
+      })
+    );
   }
 
   async function loadOverlaySource({ forceAuto = false, keepSaved = true, tilesOnly = false } = {}) {
@@ -685,7 +754,7 @@ export function createViewer(
       overlayLabelsEl.innerHTML = '';
 
       let grid = ov.grid;
-      let transform = { tx: ov.tx, ty: ov.ty, scale: ov.scale, rotDeg: ov.rotDeg };
+      let transform = getOverlayMatrix();
       let statusMsg = ov.status;
       let statusKind = ov.statusKind;
 
@@ -693,7 +762,7 @@ export function createViewer(
         const saved = keepSaved && !forceAuto ? loadSavedOverlayAlignment(map.id, getOverlayKey()) : null;
         if (saved && saved.grid) {
           grid = saved.grid;
-          transform = { tx: saved.tx, ty: saved.ty, scale: saved.scale, rotDeg: saved.rotDeg || 0 };
+          transform = normalizeTransform(saved);
           statusMsg = '✓ Alineación guardada restaurada.';
           statusKind = 'ok';
         } else if (ov.modernRegion === 'auto') {
@@ -701,7 +770,8 @@ export function createViewer(
           if (auto.ok) {
             grid = auto.grid;
             transform = auto.transform;
-            statusMsg = `✓ Auto-alineado con ${auto.inlierCount} lugares (${auto.matchedNames.slice(0, 4).join(', ')}${auto.matchedNames.length > 4 ? '…' : ''}).`;
+            const modeTag = auto.kind === 'affine' ? 'afín' : 'proporcional';
+            statusMsg = `✓ Auto-alineado (${modeTag}, ${auto.inlierCount} lugares, ±${Math.round(auto.rmsError)} px): ${auto.matchedNames.slice(0, 4).join(', ')}${auto.matchedNames.length > 4 ? '…' : ''}.`;
             statusKind = 'ok';
           } else {
             const preset = buildRegionalModernGrid('tierra-prometida', state.natW, state.natH);
@@ -714,7 +784,7 @@ export function createViewer(
           const preset = buildRegionalModernGrid(ov.modernRegion, state.natW, state.natH);
           grid = preset.grid;
           transform = preset.transform;
-          statusMsg = `Región: ${REGION_PRESETS[ov.modernRegion]?.label || ov.modernRegion}. Usa 📍 2 pts para afinar.`;
+          statusMsg = `Región: ${REGION_PRESETS[ov.modernRegion]?.label || ov.modernRegion}. Usa 📍 2 pts o 📐 3 pts para afinar.`;
           statusKind = 'info';
         }
       }
@@ -722,10 +792,7 @@ export function createViewer(
       ov.grid = grid;
       ov.mediaW = grid.canvasW;
       ov.mediaH = grid.canvasH;
-      ov.tx = transform.tx;
-      ov.ty = transform.ty;
-      ov.scale = transform.scale;
-      ov.rotDeg = transform.rotDeg;
+      setOverlayMatrix(transform);
       ov.ready = true;
       syncFineInputs();
       setCmpStatus(`${statusMsg ? `${statusMsg} ` : ''}Cargando mapa moderno...`, statusKind);
@@ -788,25 +855,20 @@ export function createViewer(
 
       const saved = keepSaved && !forceAuto ? loadSavedOverlayAlignment(map.id, getOverlayKey()) : null;
       if (saved) {
-        ov.tx = saved.tx;
-        ov.ty = saved.ty;
-        ov.scale = saved.scale;
-        ov.rotDeg = saved.rotDeg || 0;
+        setOverlayMatrix(saved);
         setCmpStatus('✓ Alineación guardada restaurada.', 'ok');
       } else {
         const auto = autoAlignTwoMaps(map, ovMap, state.natW, state.natH, overW, overH);
         if (auto.ok) {
-          ov.tx = auto.transform.tx;
-          ov.ty = auto.transform.ty;
-          ov.scale = auto.transform.scale;
-          ov.rotDeg = auto.transform.rotDeg;
+          setOverlayMatrix(auto.transform);
+          const modeTag = auto.kind === 'affine' ? 'afín' : 'proporcional';
           setCmpStatus(
-            `✓ Auto-alineado con ${auto.inlierCount} lugares en común (${auto.matchedNames.slice(0, 4).join(', ')}${auto.matchedNames.length > 4 ? '…' : ''}).`,
+            `✓ Auto-alineado (${modeTag}, ${auto.inlierCount} lugares, ±${Math.round(auto.rmsError)} px): ${auto.matchedNames.slice(0, 4).join(', ')}${auto.matchedNames.length > 4 ? '…' : ''}.`,
             'ok'
           );
         } else {
           centerFitLocalOverlay(overW, overH);
-          setCmpStatus(`⚠ ${auto.reason} Usa 📍 2 pts o ✋ Mover.`, 'warn');
+          setCmpStatus(`⚠ ${auto.reason} Usa 📍 2 pts, 📐 3 pts o ✋ Mover.`, 'warn');
         }
       }
       syncFineInputs();
@@ -836,14 +898,11 @@ export function createViewer(
     ov.ready = true;
     const saved = keepSaved && !forceAuto ? loadSavedOverlayAlignment(map.id, getOverlayKey()) : null;
     if (saved) {
-      ov.tx = saved.tx;
-      ov.ty = saved.ty;
-      ov.scale = saved.scale;
-      ov.rotDeg = saved.rotDeg || 0;
+      setOverlayMatrix(saved);
       setCmpStatus('✓ Alineación guardada restaurada.', 'ok');
     } else {
       centerFitLocalOverlay(ov.localW, ov.localH);
-      setCmpStatus('Usa 📍 2 pts para calzar esta imagen exactamente sobre el mapa base.', 'info');
+      setCmpStatus('Usa 📍 2 pts o 📐 3 pts para calzar esta imagen exactamente sobre el mapa base.', 'info');
     }
     syncFineInputs();
     updateOverlayVisuals();
@@ -1618,8 +1677,13 @@ export function createViewer(
   });
 
   cmpCalibBtn.addEventListener('click', () => {
-    if (state.calib.active) cancelCalibration();
-    else startCalibration();
+    if (state.calib.active && state.calib.targetPts === 2) cancelCalibration();
+    else startCalibration(2);
+  });
+
+  cmpCalib3Btn?.addEventListener('click', () => {
+    if (state.calib.active && state.calib.targetPts === 3) cancelCalibration();
+    else startCalibration(3);
   });
 
   calibCancelBtn.addEventListener('click', () => cancelCalibration());
@@ -1638,6 +1702,10 @@ export function createViewer(
     updateOverlayVisuals();
   });
 
+  cmpLockScaleChk?.addEventListener('change', () => {
+    state.overlay.lockScale = cmpLockScaleChk.checked;
+  });
+
   const getBaseCenterPivot = () => {
     const vw = viewportEl.clientWidth || state.natW;
     const vh = viewportEl.clientHeight || state.natH;
@@ -1647,20 +1715,35 @@ export function createViewer(
     };
   };
 
-  cmpScaleInput.addEventListener('input', () => {
+  cmpScaleXInput.addEventListener('input', () => {
     if (!state.overlay.ready) return;
-    const nextScale = Math.max(0.15, Math.min(4, Number(cmpScaleInput.value) / 100));
+    const cur = getOverlayMatrix();
+    const dec = decomposeAffine(cur);
+    const nextScaleX = Math.max(0.15, Math.min(4, Number(cmpScaleXInput.value) / 100));
+    const ratio = nextScaleX / Math.max(0.01, dec.scaleX);
+    const nextScaleY = state.overlay.lockScale
+      ? Math.max(0.15, Math.min(4, dec.scaleY * ratio))
+      : dec.scaleY;
     const piv = getBaseCenterPivot();
-    const t = pivotTransform(
-      { tx: state.overlay.tx, ty: state.overlay.ty, scale: state.overlay.scale, rotDeg: state.overlay.rotDeg },
-      piv.x,
-      piv.y,
-      nextScale,
-      state.overlay.rotDeg
-    );
-    state.overlay.tx = t.tx;
-    state.overlay.ty = t.ty;
-    state.overlay.scale = t.scale;
+    const t = pivotTransform(cur, piv.x, piv.y, nextScaleX, dec.rotDeg, nextScaleY);
+    setOverlayMatrix(t);
+    syncFineInputs();
+    saveCurrentAlignment();
+    updateOverlayVisuals();
+  });
+
+  cmpScaleYInput.addEventListener('input', () => {
+    if (!state.overlay.ready) return;
+    const cur = getOverlayMatrix();
+    const dec = decomposeAffine(cur);
+    const nextScaleY = Math.max(0.15, Math.min(4, Number(cmpScaleYInput.value) / 100));
+    const ratio = nextScaleY / Math.max(0.01, dec.scaleY);
+    const nextScaleX = state.overlay.lockScale
+      ? Math.max(0.15, Math.min(4, dec.scaleX * ratio))
+      : dec.scaleX;
+    const piv = getBaseCenterPivot();
+    const t = pivotTransform(cur, piv.x, piv.y, nextScaleX, dec.rotDeg, nextScaleY);
+    setOverlayMatrix(t);
     syncFineInputs();
     saveCurrentAlignment();
     updateOverlayVisuals();
@@ -1668,18 +1751,12 @@ export function createViewer(
 
   cmpRotInput.addEventListener('input', () => {
     if (!state.overlay.ready) return;
+    const cur = getOverlayMatrix();
+    const dec = decomposeAffine(cur);
     const nextRot = Number(cmpRotInput.value) || 0;
     const piv = getBaseCenterPivot();
-    const t = pivotTransform(
-      { tx: state.overlay.tx, ty: state.overlay.ty, scale: state.overlay.scale, rotDeg: state.overlay.rotDeg },
-      piv.x,
-      piv.y,
-      state.overlay.scale,
-      nextRot
-    );
-    state.overlay.tx = t.tx;
-    state.overlay.ty = t.ty;
-    state.overlay.rotDeg = t.rotDeg;
+    const t = pivotTransform(cur, piv.x, piv.y, dec.scaleX, nextRot, dec.scaleY);
+    setOverlayMatrix(t);
     syncFineInputs();
     saveCurrentAlignment();
     updateOverlayVisuals();
@@ -1723,6 +1800,17 @@ export function createViewer(
     },
     { passive: true }
   );
+
+  btnRenameMap?.addEventListener('click', () => {
+    const map = getActiveMap();
+    if (!map) return;
+    onRenameMap?.(map, {
+      onSaved: (saved) => {
+        stageTitle.textContent = saved.title;
+        renderSidebar();
+      }
+    });
+  });
 
   btnEditMap.addEventListener('click', () => {
     const map = getActiveMap();

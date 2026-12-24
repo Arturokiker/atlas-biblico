@@ -3,6 +3,7 @@ import {
   isAuthorizedUser,
   isEmbeddedWebview,
   migrateCloudImagesToLocal,
+  saveMap,
   seedInitialMapsIfEmpty,
   signInWithGoogle,
   signOutUser,
@@ -178,6 +179,117 @@ function setActiveTab(tab) {
   if (tab === 'stitch') stitcherApi?.refreshMaps();
 }
 
+const MAP_CATEGORIES = [
+  'General',
+  'Patriarcas',
+  'Éxodo',
+  'Conquista',
+  'Jueces',
+  'Monarquía',
+  'Exilio',
+  'Nuevo Testamento',
+  'Geografía'
+];
+
+function escapeAttr(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function openRenameMapModal(mapObj, { onSaved } = {}) {
+  if (!mapObj || !currentUser) return;
+  const existing = document.querySelector('#rename-map-modal-backdrop');
+  if (existing) existing.remove();
+
+  const backdrop = document.createElement('div');
+  backdrop.id = 'rename-map-modal-backdrop';
+  backdrop.className = 'local-modal-backdrop';
+  const curCat = MAP_CATEGORIES.includes(mapObj.category) ? mapObj.category : 'General';
+
+  backdrop.innerHTML = `
+    <div class="local-modal" style="max-width:440px;">
+      <div class="local-modal-head">
+        <div>
+          <h2>Editar datos del mapa</h2>
+          <p class="local-modal-sub">Cambia el título o la categoría sin perder etiquetas ni la imagen local.</p>
+        </div>
+        <button type="button" class="btn-icon" id="rm-btn-close" title="Cerrar">×</button>
+      </div>
+      <form id="rm-form" style="display:flex;flex-direction:column;gap:12px;">
+        <div class="form-field" style="margin-bottom:0;">
+          <label for="rm-title">Título del mapa</label>
+          <input type="text" id="rm-title" maxlength="160" required value="${escapeAttr(mapObj.title)}">
+        </div>
+        <div class="form-field" style="margin-bottom:0;">
+          <label for="rm-category">Categoría / Época</label>
+          <select id="rm-category">
+            ${MAP_CATEGORIES.map(
+              (c) => `<option value="${escapeAttr(c)}" ${c === curCat ? 'selected' : ''}>${escapeAttr(c)}</option>`
+            ).join('')}
+          </select>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+          <button type="button" class="btn-secondary" id="rm-btn-cancel">Cancelar</button>
+          <button type="submit" class="btn-primary" id="rm-btn-save" style="padding:9px 18px;font-size:0.86rem;">Guardar nombre</button>
+        </div>
+      </form>
+    </div>
+  `;
+
+  document.body.appendChild(backdrop);
+  const titleInput = backdrop.querySelector('#rm-title');
+  const catSelect = backdrop.querySelector('#rm-category');
+  const saveBtn = backdrop.querySelector('#rm-btn-save');
+  const close = () => backdrop.remove();
+
+  backdrop.querySelector('#rm-btn-close')?.addEventListener('click', close);
+  backdrop.querySelector('#rm-btn-cancel')?.addEventListener('click', close);
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) close();
+  });
+
+  setTimeout(() => {
+    titleInput?.focus();
+    titleInput?.select();
+  }, 20);
+
+  backdrop.querySelector('#rm-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const nextTitle = titleInput.value.trim().slice(0, 160);
+    if (!nextTitle) {
+      toast('Escribe un título válido', 'error');
+      return;
+    }
+    const nextCategory = catSelect.value || 'General';
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'Guardando...';
+    try {
+      const latest = maps.find((m) => m.id === mapObj.id) || mapObj;
+      const saved = await saveMap(
+        { ...latest, title: nextTitle, category: nextCategory },
+        currentUser,
+        { isNew: false }
+      );
+      maps = maps.map((m) => (m.id === saved.id ? { ...m, ...saved } : m));
+      maps.sort((a, b) => a.title.localeCompare(b.title, 'es'));
+      onSaved?.(saved);
+      viewerApi?.refreshMaps();
+      editorApi?.refreshMaps();
+      stitcherApi?.refreshMaps();
+      refreshLocalImagesBadge();
+      close();
+      toast('Nombre del mapa actualizado', 'ok');
+    } catch (err) {
+      toast(err.message || 'No se pudo actualizar el mapa', 'error');
+      saveBtn.disabled = false;
+      saveBtn.textContent = 'Guardar nombre';
+    }
+  });
+}
+
 function renderAppShell(user) {
   const safeName = (user.displayName || user.email || '').replace(/</g, '&lt;');
   const photo = user.photoURL
@@ -233,7 +345,8 @@ function renderAppShell(user) {
       refreshLocalImagesBadge();
       editorApi?.reloadActiveMap();
       stitcherApi?.refreshMaps({ clearCache: true });
-    }
+    },
+    onRenameMap: (mapObj, opts) => openRenameMapModal(mapObj, opts)
   });
 
   editorApi = createEditor(document.getElementById('tab-editor'), {
@@ -250,7 +363,8 @@ function renderAppShell(user) {
       refreshLocalImagesBadge();
       viewerApi?.reloadActiveMap();
       stitcherApi?.refreshMaps({ clearCache: true });
-    }
+    },
+    onRenameMap: (mapObj, opts) => openRenameMapModal(mapObj, opts)
   });
 
   scannerApi = createScanner(document.getElementById('tab-scanner'), {

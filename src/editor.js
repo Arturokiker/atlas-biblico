@@ -17,7 +17,7 @@ function deepClone(x) {
 
 export function createEditor(
   container,
-  { getMaps, getUser, toast, onMapsChanged, onOpenLocalImages, onLocalImagesChanged }
+  { getMaps, getUser, toast, onMapsChanged, onOpenLocalImages, onLocalImagesChanged, onRenameMap }
 ) {
   let workingMap = null; // copia editable del mapa activo
   let isDirty = false;
@@ -47,6 +47,7 @@ export function createEditor(
       <div class="editor-main">
         <div class="editor-toolbar">
           <select id="e-sel-map" title="Seleccionar mapa"></select>
+          <button type="button" class="btn-icon" id="e-btn-rename-map" title="Cambiar nombre o categoría del mapa">✎</button>
           <button type="button" class="btn-icon" id="e-btn-undo" title="Deshacer (Ctrl+Z)" disabled>↩</button>
           <button type="button" class="btn-icon" id="e-btn-redo" title="Rehacer (Ctrl+Y)" disabled>↪</button>
           <div class="toolbar-sep"></div>
@@ -113,6 +114,7 @@ export function createEditor(
   `;
 
   const selMap = container.querySelector('#e-sel-map');
+  const btnRenameMap = container.querySelector('#e-btn-rename-map');
   const btnUndo = container.querySelector('#e-btn-undo');
   const btnRedo = container.querySelector('#e-btn-redo');
   const toolBtns = {
@@ -600,6 +602,18 @@ export function createEditor(
 
   // Eventos de barra de herramientas
   selMap.addEventListener('change', () => loadMap(selMap.value));
+  btnRenameMap?.addEventListener('click', () => {
+    if (!workingMap) return;
+    onRenameMap?.(workingMap, {
+      onSaved: (saved) => {
+        workingMap.title = saved.title;
+        workingMap.category = saved.category;
+        refreshSelect();
+        selMap.value = workingMap.id;
+        onMapsChanged?.();
+      }
+    });
+  });
   Object.entries(toolBtns).forEach(([k, b]) => b.addEventListener('click', () => setTool(k)));
 
   btnUndo.addEventListener('click', () => {

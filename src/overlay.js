@@ -18,7 +18,7 @@ export const BIBLICAL_GAZETTEER = [
   { name: 'Quiryat-jearim', aliases: ['kiriat jearim'], lat: 31.805, lon: 35.099 },
   { name: 'Bet-semes', aliases: ['beth semes'], lat: 31.751, lon: 34.974 },
   { name: 'Gezer', aliases: [], lat: 31.859, lon: 34.919 },
-  { name: 'Afec', aliases: ['antipatris'], lat: 32.106, lon: 34.929 },
+  { name: 'Afec', aliases: ['afeq', 'antipatris'], lat: 32.106, lon: 34.929 },
   { name: 'Gilgal', aliases: [], lat: 31.869, lon: 35.479 },
   { name: 'En-guedí', aliases: ['en gedi', 'engadi'], lat: 31.46, lon: 35.388 },
   { name: 'Arad', aliases: [], lat: 31.281, lon: 35.125 },
@@ -82,7 +82,7 @@ export const BIBLICAL_GAZETTEER = [
   { name: 'Dibón', aliases: [], lat: 31.502, lon: 35.778 },
   { name: 'Aroer', aliases: [], lat: 31.467, lon: 35.825 },
   { name: 'Ar', aliases: [], lat: 31.345, lon: 35.744 },
-  { name: 'Qir-haresete', aliases: ['quir hareset', 'qir hareset'], lat: 31.181, lon: 35.704 },
+  { name: 'Qir-haresete', aliases: ['quir hareset', 'qir hareset', 'quir de moab', 'quir heres'], lat: 31.181, lon: 35.704 },
   { name: 'Ramot-galaad', aliases: [], lat: 32.502, lon: 36.02 },
   { name: 'Jabes-galaad', aliases: [], lat: 32.4, lon: 35.676 },
   { name: 'Sucot', aliases: [], lat: 32.198, lon: 35.622 },
@@ -158,6 +158,80 @@ export const REGION_PRESETS = {
   }
 };
 
+const BROAD_REGIONS = new Set([
+  'egipto',
+  'siria',
+  'edom',
+  'moab',
+  'amon',
+  'ammon',
+  'juda',
+  'galilea',
+  'samaria',
+  'filistea',
+  'canaan',
+  'canan',
+  'galaad',
+  'araba',
+  'negueb',
+  'neguev',
+  'sur',
+  'mesopotamia',
+  'asiria',
+  'babilonia',
+  'caldea',
+  'fenicia',
+  'israel'
+]);
+
+/**
+ * Extrae alias de etiquetas entre paréntesis o separadas por punto y coma,
+ * p. ej. "Afeq (Antípatris)" -> ["afeq", "antipatris"], "Quir de Moab (Quir-haréset; Quir-heres)".
+ */
+export function extractLabelCandidates(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return [];
+  const out = [];
+  const add = (val) => {
+    const n = normalizar(val);
+    if (n && n.length >= 2 && !out.includes(n)) out.push(n);
+  };
+
+  const outside = s.replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  if (outside) {
+    outside.split(/[;\/]/).forEach(add);
+  }
+  const parenMatches = s.match(/\(([^)]+)\)/g) || [];
+  for (const pm of parenMatches) {
+    pm.slice(1, -1)
+      .split(/[;,\/]/)
+      .forEach(add);
+  }
+  add(s);
+  return out;
+}
+
+/**
+ * Detecta nombres de regiones amplias, rutas, mares, ríos o cajas enormes para
+ * dar prioridad a ciudades puntuales durante el ajuste automático.
+ */
+export function isBroadFeature(rawText, box, mapW = 1200, mapH = 1500) {
+  const raw = String(rawText || '').trim();
+  const n = normalizar(raw);
+  if (!n) return true;
+  if (/^(mar |rio |lago |valle |desierto |via |camino |ruta |golfo |llanura |tierras |montes )/.test(n)) {
+    return true;
+  }
+  if (box && (box.w > mapW * 0.18 || box.h > mapH * 0.09)) return true;
+
+  const letters = raw.replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ]/g, '');
+  const isAllCaps = letters.length >= 3 && letters === letters.toUpperCase();
+  if (BROAD_REGIONS.has(n) && isAllCaps) return true;
+  const wordCount = raw.split(/\s+/).filter(Boolean).length;
+  if (isAllCaps && wordCount <= 2 && box && box.w > mapW * 0.08) return true;
+  return false;
+}
+
 export function latLonToMercator(lat, lon) {
   const clampedLat = Math.max(-85.0511, Math.min(85.0511, Number(lat) || 0));
   const x = (Number(lon) + 180) / 360;
@@ -173,45 +247,111 @@ export function mercatorToLatLon(mx, my) {
   return { lat, lon };
 }
 
-export function transformPoint(x, y, t) {
+/**
+ * Convierte cualquier transformación (afín 6-DOF `{ a, b, c, d, tx, ty }` o similitud heredada `{ scale, rotDeg, tx, ty }`)
+ * a formato matriz afín 2D `{ a, b, c, d, tx, ty }`.
+ * Convención: bx = a * x + c * y + tx, by = b * x + d * y + ty (compatible con CSS `matrix(a, b, c, d, tx, ty)`).
+ */
+export function normalizeTransform(t) {
+  if (!t) return { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+  if (
+    Number.isFinite(t.a) &&
+    Number.isFinite(t.b) &&
+    Number.isFinite(t.c) &&
+    Number.isFinite(t.d)
+  ) {
+    return {
+      a: Number(t.a),
+      b: Number(t.b),
+      c: Number(t.c),
+      d: Number(t.d),
+      tx: Number(t.tx) || 0,
+      ty: Number(t.ty) || 0
+    };
+  }
+  const s = Number(t.scale) || 1;
   const rad = ((Number(t.rotDeg) || 0) * Math.PI) / 180;
   const cos = Math.cos(rad);
   const sin = Math.sin(rad);
-  const s = Number(t.scale) || 1;
   return {
-    x: s * (cos * x - sin * y) + (Number(t.tx) || 0),
-    y: s * (sin * x + cos * y) + (Number(t.ty) || 0)
+    a: s * cos,
+    b: s * sin,
+    c: -s * sin,
+    d: s * cos,
+    tx: Number(t.tx) || 0,
+    ty: Number(t.ty) || 0
+  };
+}
+
+export function decomposeAffine(t) {
+  const m = normalizeTransform(t);
+  const scaleX = Math.hypot(m.a, m.b);
+  const scaleY = Math.hypot(m.c, m.d);
+  const rotDeg = (Math.atan2(m.b, m.a) * 180) / Math.PI;
+  let skewDeg = ((Math.atan2(m.d, m.c) - Math.atan2(m.b, m.a) - Math.PI / 2) * 180) / Math.PI;
+  while (skewDeg <= -180) skewDeg += 360;
+  while (skewDeg > 180) skewDeg -= 360;
+  return {
+    tx: m.tx,
+    ty: m.ty,
+    scaleX,
+    scaleY,
+    rotDeg,
+    skewDeg
+  };
+}
+
+export function composeAffine({ tx = 0, ty = 0, scaleX = 1, scaleY = 1, rotDeg = 0 }) {
+  const rad = ((Number(rotDeg) || 0) * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const sx = Number(scaleX) || 1;
+  const sy = Number(scaleY) || 1;
+  return {
+    a: sx * cos,
+    b: sx * sin,
+    c: -sy * sin,
+    d: sy * cos,
+    tx: Number(tx) || 0,
+    ty: Number(ty) || 0
+  };
+}
+
+export function transformPoint(x, y, t) {
+  const m = normalizeTransform(t);
+  return {
+    x: m.a * x + m.c * y + m.tx,
+    y: m.b * x + m.d * y + m.ty
   };
 }
 
 export function inverseTransformPoint(bx, by, t) {
-  const rad = ((Number(t.rotDeg) || 0) * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const s = Math.max(1e-12, Number(t.scale) || 1);
-  const dx = (bx - (Number(t.tx) || 0)) / s;
-  const dy = (by - (Number(t.ty) || 0)) / s;
+  const m = normalizeTransform(t);
+  const det = m.a * m.d - m.b * m.c;
+  if (Math.abs(det) < 1e-18) return { x: bx, y: by };
+  const dx = bx - m.tx;
+  const dy = by - m.ty;
   return {
-    x: cos * dx + sin * dy,
-    y: -sin * dx + cos * dy
+    x: (m.d * dx - m.c * dy) / det,
+    y: (-m.b * dx + m.a * dy) / det
   };
 }
 
 /**
- * Ajusta escala y rotación manteniendo inmóvil un punto pivote en coordenadas del mapa base.
+ * Ajusta escala X, escala Y y rotación manteniendo inmóvil un punto pivote en coordenadas del mapa base.
  */
-export function pivotTransform(t, basePivotX, basePivotY, nextScale, nextRotDeg) {
+export function pivotTransform(t, basePivotX, basePivotY, nextScaleX, nextRotDeg, nextScaleY = nextScaleX) {
   const srcPivot = inverseTransformPoint(basePivotX, basePivotY, t);
-  const next = {
-    scale: nextScale,
-    rotDeg: nextRotDeg,
+  const next = composeAffine({
     tx: 0,
-    ty: 0
-  };
+    ty: 0,
+    scaleX: nextScaleX,
+    scaleY: nextScaleY,
+    rotDeg: nextRotDeg
+  });
   const moved = transformPoint(srcPivot.x, srcPivot.y, next);
   return {
-    scale: nextScale,
-    rotDeg: nextRotDeg,
+    ...next,
     tx: basePivotX - moved.x,
     ty: basePivotY - moved.y
   };
@@ -235,38 +375,80 @@ export function fitTwoPointSimilarity(src0, src1, dst0, dst1) {
   const rotDeg = (Math.atan2(b, a) * 180) / Math.PI;
   const tx = dst0.x - (a * src0.x - b * src0.y);
   const ty = dst0.y - (b * src0.x + a * src0.y);
-  return { tx, ty, scale, rotDeg };
+  return { a, b, c: -b, d: a, tx, ty, scale, rotDeg };
 }
 
-function fitLeastSquaresSimilarity(pairs) {
-  const n = pairs.length;
-  if (n < 2) return null;
+function solve3x3(A, rhs) {
+  const M = A.map((row, i) => [row[0], row[1], row[2], rhs[i]]);
+  for (let col = 0; col < 3; col++) {
+    let piv = col;
+    for (let r = col + 1; r < 3; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[piv][col])) piv = r;
+    }
+    [M[col], M[piv]] = [M[piv], M[col]];
+    if (Math.abs(M[col][col]) < 1e-18) return null;
+    const div = M[col][col];
+    for (let j = col; j < 4; j++) M[col][j] /= div;
+    for (let r = 0; r < 3; r++) {
+      if (r === col) continue;
+      const f = M[r][col];
+      for (let j = col; j < 4; j++) M[r][j] -= f * M[col][j];
+    }
+  }
+  return [M[0][3], M[1][3], M[2][3]];
+}
+
+/**
+ * Ajuste exacto de transformación afín 6-DOF a partir de 3 pares de puntos no colineales.
+ */
+export function fitThreePointAffine(src0, src1, src2, dst0, dst1, dst2) {
+  const A = [
+    [src0.x, src0.y, 1],
+    [src1.x, src1.y, 1],
+    [src2.x, src2.y, 1]
+  ];
+  const rx = solve3x3(A, [dst0.x, dst1.x, dst2.x]);
+  const ry = solve3x3(A, [dst0.y, dst1.y, dst2.y]);
+  if (!rx || !ry) return null;
+  const m = { a: rx[0], c: rx[1], tx: rx[2], b: ry[0], d: ry[1], ty: ry[2] };
+  const det = m.a * m.d - m.b * m.c;
+  if (!Number.isFinite(det) || det <= 1e-12) return null;
+  const dec = decomposeAffine(m);
+  return { ...m, scale: Math.sqrt(det), scaleX: dec.scaleX, scaleY: dec.scaleY, rotDeg: dec.rotDeg, skewDeg: dec.skewDeg };
+}
+
+function fitWeightedSimilarity(pairs, weights) {
+  let wSum = 0;
   let msx = 0;
   let msy = 0;
   let mdx = 0;
   let mdy = 0;
-  for (const p of pairs) {
-    msx += p.src.x;
-    msy += p.src.y;
-    mdx += p.dst.x;
-    mdy += p.dst.y;
+  for (let i = 0; i < pairs.length; i++) {
+    const w = weights ? weights[i] : 1;
+    msx += w * pairs[i].src.x;
+    msy += w * pairs[i].src.y;
+    mdx += w * pairs[i].dst.x;
+    mdy += w * pairs[i].dst.y;
+    wSum += w;
   }
-  msx /= n;
-  msy /= n;
-  mdx /= n;
-  mdy /= n;
+  if (wSum <= 1e-12) return null;
+  msx /= wSum;
+  msy /= wSum;
+  mdx /= wSum;
+  mdy /= wSum;
 
   let numA = 0;
   let numB = 0;
   let den = 0;
-  for (const p of pairs) {
-    const sx = p.src.x - msx;
-    const sy = p.src.y - msy;
-    const dx = p.dst.x - mdx;
-    const dy = p.dst.y - mdy;
-    numA += sx * dx + sy * dy;
-    numB += sx * dy - sy * dx;
-    den += sx * sx + sy * sy;
+  for (let i = 0; i < pairs.length; i++) {
+    const w = weights ? weights[i] : 1;
+    const sx = pairs[i].src.x - msx;
+    const sy = pairs[i].src.y - msy;
+    const dx = pairs[i].dst.x - mdx;
+    const dy = pairs[i].dst.y - mdy;
+    numA += w * (sx * dx + sy * dy);
+    numB += w * (sx * dy - sy * dx);
+    den += w * (sx * sx + sy * sy);
   }
   if (den < 1e-12) return null;
   const a = numA / den;
@@ -276,7 +458,87 @@ function fitLeastSquaresSimilarity(pairs) {
   const rotDeg = (Math.atan2(b, a) * 180) / Math.PI;
   const tx = mdx - (a * msx - b * msy);
   const ty = mdy - (b * msx + a * msy);
-  return { tx, ty, scale, rotDeg };
+  return { a, b, c: -b, d: a, tx, ty, scale, scaleX: scale, scaleY: scale, rotDeg, skewDeg: 0 };
+}
+
+function fitWeightedAffine(pairs, weights) {
+  let sxx = 0;
+  let sxy = 0;
+  let sx = 0;
+  let syy = 0;
+  let sy = 0;
+  let sw = 0;
+  let sxu = 0;
+  let syu = 0;
+  let su = 0;
+  let sxv = 0;
+  let syv = 0;
+  let sv = 0;
+
+  for (let i = 0; i < pairs.length; i++) {
+    const w = weights ? weights[i] : 1;
+    const { x, y } = pairs[i].src;
+    const { x: u, y: v } = pairs[i].dst;
+    sxx += w * x * x;
+    sxy += w * x * y;
+    sx += w * x;
+    syy += w * y * y;
+    sy += w * y;
+    sw += w;
+    sxu += w * x * u;
+    syu += w * y * u;
+    su += w * u;
+    sxv += w * x * v;
+    syv += w * y * v;
+    sv += w * v;
+  }
+
+  const A = [
+    [sxx, sxy, sx],
+    [sxy, syy, sy],
+    [sx, sy, sw]
+  ];
+  const rx = solve3x3(A, [sxu, syu, su]);
+  const ry = solve3x3(A, [sxv, syv, sv]);
+  if (!rx || !ry) return null;
+  const m = { a: rx[0], c: rx[1], tx: rx[2], b: ry[0], d: ry[1], ty: ry[2] };
+  const det = m.a * m.d - m.b * m.c;
+  if (!Number.isFinite(det) || det <= 1e-12) return null;
+  const dec = decomposeAffine(m);
+  return { ...m, scale: Math.sqrt(det), scaleX: dec.scaleX, scaleY: dec.scaleY, rotDeg: dec.rotDeg, skewDeg: dec.skewDeg };
+}
+
+function calcErrors(pairs, m) {
+  return pairs.map((p) => {
+    const mapped = transformPoint(p.src.x, p.src.y, m);
+    return Math.hypot(mapped.x - p.dst.x, mapped.y - p.dst.y);
+  });
+}
+
+function calcRms(errs) {
+  if (!errs.length) return Infinity;
+  return Math.sqrt(errs.reduce((s, e) => s + e * e, 0) / errs.length);
+}
+
+function medianVal(vals) {
+  if (!vals.length) return 0;
+  const s = [...vals].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function refineWithHuberIRLS(pairs, baseWeights, fitFn, initModel, rounds = 4) {
+  let model = initModel;
+  for (let r = 0; r < rounds; r++) {
+    const errs = calcErrors(pairs, model);
+    const med = medianVal(errs) || 12;
+    const delta = Math.max(8, med * 1.3);
+    const w = errs.map((e, i) => (baseWeights[i] ?? 1) * (e <= delta ? 1 : delta / e));
+    const next = fitFn(pairs, w);
+    if (!next) break;
+    model = next;
+  }
+  return model;
 }
 
 function spreadSubset(pairs, maxCount = 32) {
@@ -289,17 +551,9 @@ function spreadSubset(pairs, maxCount = 32) {
   return out;
 }
 
-/**
- * RANSAC determinista de similitud 2D (descarta ubicaciones ambiguas u outliers).
- */
-export function estimateSimilarityTransform(
-  pairs,
-  { maxTol = 45, maxRotDeg = 35, minScale = 1e-6, maxScale = 1e9 } = {}
-) {
-  if (!Array.isArray(pairs) || pairs.length < 2) return null;
+function runSimilarityRansac(pairs, { maxTol, maxRotDeg, minScale, maxScale }) {
   const sample = spreadSubset(pairs, 32);
   let best = null;
-
   for (let i = 0; i < sample.length; i++) {
     for (let j = i + 1; j < sample.length; j++) {
       const p0 = sample[i];
@@ -331,54 +585,129 @@ export function estimateSimilarityTransform(
       }
     }
   }
+  return best;
+}
 
+/**
+ * Estima la mejor transformación (Similitud o Afín 6-DOF con Huber IRLS) mediante RANSAC.
+ * Da prioridad a ciudades puntuales (weight >= 1) y solo recurre a etiquetas amplias si hacen falta.
+ */
+export function estimateBestTransform(
+  pairs,
+  { maxTol = 45, maxRotDeg = 35, minScale = 1e-6, maxScale = 1e9, allowAffine = true } = {}
+) {
+  if (!Array.isArray(pairs) || pairs.length < 2) return null;
+
+  const pointPairs = pairs.filter((p) => (p.weight ?? 1) >= 0.9);
+  const ransacOpts = { maxTol, maxRotDeg, minScale, maxScale };
+
+  let best = null;
+  if (pointPairs.length >= 3) {
+    const ptBest = runSimilarityRansac(pointPairs, ransacOpts);
+    if (ptBest && ptBest.inliers.length >= 3) {
+      best = ptBest;
+    }
+  }
+  if (!best) {
+    best = runSimilarityRansac(pairs, ransacOpts);
+  }
   if (!best) return null;
-  const refined = fitLeastSquaresSimilarity(best.inliers);
-  if (!refined) return null;
-  if (Math.abs(refined.rotDeg) > maxRotDeg || refined.scale < minScale || refined.scale > maxScale) {
+
+  // Ampliar inliers con el conjunto completo usando el modelo ajustado a los puntos iniciales
+  const seedWeights = best.inliers.map((p) => p.weight ?? 1);
+  const seedSim = fitWeightedSimilarity(best.inliers, seedWeights);
+  if (!seedSim) return null;
+
+  const allErrs = calcErrors(pairs, seedSim);
+  const expandTol = Math.max(maxTol * 1.15, maxTol);
+  const expanded = pairs.filter((_, i) => allErrs[i] <= expandTol);
+  const finalInliers = expanded.length >= 2 ? expanded : best.inliers;
+  const baseWeights = finalInliers.map((p) => p.weight ?? 1);
+
+  const simRefined = refineWithHuberIRLS(finalInliers, baseWeights, fitWeightedSimilarity, seedSim, 4);
+  if (
+    !simRefined ||
+    Math.abs(simRefined.rotDeg) > maxRotDeg ||
+    simRefined.scale < minScale ||
+    simRefined.scale > maxScale
+  ) {
     return null;
   }
 
-  let finalSumSq = 0;
-  for (const p of best.inliers) {
-    const mapped = transformPoint(p.src.x, p.src.y, refined);
-    const err = Math.hypot(mapped.x - p.dst.x, mapped.y - p.dst.y);
-    finalSumSq += err * err;
+  const simRms = calcRms(calcErrors(finalInliers, simRefined));
+  let chosen = { ...simRefined, kind: 'similarity', rmsError: simRms };
+
+  if (allowAffine && finalInliers.length >= 4) {
+    const affInit = fitWeightedAffine(finalInliers, baseWeights);
+    if (affInit) {
+      const affRefined = refineWithHuberIRLS(finalInliers, baseWeights, fitWeightedAffine, affInit, 4);
+      if (affRefined) {
+        const aspect = affRefined.scaleX / Math.max(1e-9, affRefined.scaleY);
+        const affValid =
+          aspect >= 0.65 &&
+          aspect <= 1.55 &&
+          Math.abs(affRefined.skewDeg) <= 18 &&
+          Math.abs(affRefined.rotDeg) <= 30 &&
+          affRefined.scale >= minScale &&
+          affRefined.scale <= maxScale;
+        if (affValid) {
+          const affRms = calcRms(calcErrors(finalInliers, affRefined));
+          if (affRms <= simRms * 1.02) {
+            chosen = { ...affRefined, kind: 'affine', rmsError: affRms };
+          }
+        }
+      }
+    }
   }
-  const rmsError = Math.sqrt(finalSumSq / best.inliers.length);
-  const matchedNames = [...new Set(best.inliers.map((p) => p.name).filter(Boolean))];
+
+  const matchedNames = [...new Set(finalInliers.map((p) => p.name).filter(Boolean))];
   return {
-    ...refined,
-    inlierCount: best.inliers.length,
-    matchedNames,
-    rmsError
+    ...chosen,
+    inlierCount: finalInliers.length,
+    matchedNames
   };
 }
 
-function buildUniquePlaceMap(mapObj, targetW, targetH) {
+export function estimateSimilarityTransform(pairs, options = {}) {
+  return estimateBestTransform(pairs, { ...options, allowAffine: false });
+}
+
+function buildCandidatePlaceMap(mapObj, targetW, targetH) {
   const sx = targetW / Math.max(1, Number(mapObj?.refW) || targetW);
   const sy = targetH / Math.max(1, Number(mapObj?.refH) || targetH);
   const grouped = new Map();
+
   for (const item of mapObj?.data || []) {
-    const key = normalizar(item?.t || '');
-    if (!key || key.length < 2 || !Array.isArray(item.c) || item.c.length < 3) continue;
-    const b = calcularCentroideYBounds(item.c);
-    if (!grouped.has(key)) grouped.set(key, []);
-    grouped.get(key).push({
-      name: String(item.t).trim(),
-      x: b.cx * sx,
-      y: b.cy * sy
-    });
+    if (!item?.t || !Array.isArray(item.c) || item.c.length < 3) continue;
+    const rawBox = calcularCentroideYBounds(item.c);
+    const box = {
+      w: rawBox.w * sx,
+      h: rawBox.h * sy,
+      cx: rawBox.cx * sx,
+      cy: rawBox.cy * sy
+    };
+    const broad = isBroadFeature(item.t, box, targetW, targetH);
+    const keys = extractLabelCandidates(item.t);
+    for (const key of keys) {
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push({
+        name: String(item.t).trim(),
+        x: box.cx,
+        y: box.cy,
+        broad
+      });
+    }
   }
   return grouped;
 }
 
 /**
- * Auto-alinea un segundo mapa del Atlas (overlay) sobre el mapa base usando lugares compartidos y sinónimos.
+ * Auto-alinea un segundo mapa del Atlas (overlay) sobre el mapa base usando lugares compartidos,
+ * alias entre paréntesis, sinónimos y ajuste Afín 6-DOF con Huber IRLS.
  */
 export function autoAlignTwoMaps(baseMap, overlayMap, baseW, baseH, overW, overH) {
-  const basePlaces = buildUniquePlaceMap(baseMap, baseW, baseH);
-  const overPlaces = buildUniquePlaceMap(overlayMap, overW, overH);
+  const basePlaces = buildCandidatePlaceMap(baseMap, baseW, baseH);
+  const overPlaces = buildCandidatePlaceMap(overlayMap, overW, overH);
 
   const pairs = [];
   const usedPairs = new Set();
@@ -397,7 +726,8 @@ export function autoAlignTwoMaps(baseMap, overlayMap, baseW, baseH, overW, overH
           pairs.push({
             name: bPt.name,
             src: { x: oPt.x, y: oPt.y },
-            dst: { x: bPt.x, y: bPt.y }
+            dst: { x: bPt.x, y: bPt.y },
+            weight: bPt.broad || oPt.broad ? 0.25 : 1
           });
         }
       }
@@ -405,20 +735,26 @@ export function autoAlignTwoMaps(baseMap, overlayMap, baseW, baseH, overW, overH
     }
   }
 
-  const maxTol = Math.max(40, Math.max(baseW, baseH) * 0.055);
-  const fit = estimateSimilarityTransform(pairs, {
+  const maxTol = Math.max(32, Math.max(baseW, baseH) * 0.042);
+  const fit = estimateBestTransform(pairs, {
     maxTol,
     maxRotDeg: 30,
     minScale: 0.1,
-    maxScale: 10
+    maxScale: 10,
+    allowAffine: true
   });
   if (!fit) {
     return { ok: false, reason: 'No se encontraron suficientes lugares en común para auto-alinear.' };
   }
-  return { ok: true, transform: { tx: fit.tx, ty: fit.ty, scale: fit.scale, rotDeg: fit.rotDeg }, ...fit };
+  return {
+    ok: true,
+    transform: { a: fit.a, b: fit.b, c: fit.c, d: fit.d, tx: fit.tx, ty: fit.ty },
+    ...fit
+  };
 }
 
 function buildGridFromMercatorBox(minX, minY, maxX, maxY, baseW, baseH, mercToBaseTransform) {
+  const m = normalizeTransform(mercToBaseTransform);
   const clampedMinX = Math.max(0, Math.min(0.9999, minX));
   const clampedMaxX = Math.max(clampedMinX + 1e-6, Math.min(0.9999, maxX));
   const clampedMinY = Math.max(0.01, Math.min(0.99, minY));
@@ -457,14 +793,15 @@ function buildGridFromMercatorBox(minX, minY, maxX, maxY, baseW, baseH, mercToBa
   const originPxX = minTileX * tileDrawSize;
   const originPxY = minTileY * tileDrawSize;
 
-  // Mapeo: tileCanvas(cx, cy) -> mercator((cx + originPxX) / worldPx, (cy + originPxY) / worldPx) -> base
-  const p0 = transformPoint(originPxX / worldPx, originPxY / worldPx, mercToBaseTransform);
-  const scale = mercToBaseTransform.scale / worldPx;
+  // Mapeo afín exacto: tileCanvas(cx, cy) -> mercator((cx + originPxX) / worldPx, (cy + originPxY) / worldPx) -> base
+  const p0 = transformPoint(originPxX / worldPx, originPxY / worldPx, m);
   const transform = {
+    a: m.a / worldPx,
+    b: m.b / worldPx,
+    c: m.c / worldPx,
+    d: m.d / worldPx,
     tx: p0.x,
-    ty: p0.y,
-    scale,
-    rotDeg: mercToBaseTransform.rotDeg
+    ty: p0.y
   };
 
   return {
@@ -474,51 +811,67 @@ function buildGridFromMercatorBox(minX, minY, maxX, maxY, baseW, baseH, mercToBa
 }
 
 /**
- * Auto-alinea un mapa moderno real (Web Mercator) sobre el mapa antiguo usando el diccionario bíblico.
+ * Auto-alinea un mapa moderno real (Web Mercator) sobre el mapa antiguo usando el diccionario bíblico
+ * y ajuste Afín 6-DOF con Huber IRLS.
  */
 export function autoAlignModernMap(baseMap, baseW, baseH) {
   const sx = baseW / Math.max(1, Number(baseMap?.refW) || baseW);
   const sy = baseH / Math.max(1, Number(baseMap?.refH) || baseH);
   const pairs = [];
-  const usedNames = new Set();
+  const usedKeys = new Set();
 
   for (const item of baseMap?.data || []) {
-    const key = normalizar(item?.t || '');
-    if (!key || !Array.isArray(item.c) || item.c.length < 3) continue;
-    let entry = GAZETTEER_LOOKUP.get(key);
-    if (!entry) {
+    if (!item?.t || !Array.isArray(item.c) || item.c.length < 3) continue;
+    const rawBox = calcularCentroideYBounds(item.c);
+    const box = {
+      w: rawBox.w * sx,
+      h: rawBox.h * sy,
+      cx: rawBox.cx * sx,
+      cy: rawBox.cy * sy
+    };
+    const candidates = extractLabelCandidates(item.t);
+    let entry = null;
+    for (const key of candidates) {
+      if (GAZETTEER_LOOKUP.has(key)) {
+        entry = GAZETTEER_LOOKUP.get(key);
+        break;
+      }
       for (const syn of obtenerSinonimos(key)) {
         if (GAZETTEER_LOOKUP.has(syn)) {
           entry = GAZETTEER_LOOKUP.get(syn);
           break;
         }
       }
+      if (entry) break;
     }
     if (!entry) continue;
-    const dedupeKey = `${entry.name}@${Math.round(calcularCentroideYBounds(item.c).cx / 40)}`;
-    if (usedNames.has(dedupeKey)) continue;
-    usedNames.add(dedupeKey);
 
-    const b = calcularCentroideYBounds(item.c);
+    const dedupeKey = `${entry.name}@${Math.round(rawBox.cx / 40)}`;
+    if (usedKeys.has(dedupeKey)) continue;
+    usedKeys.add(dedupeKey);
+
+    const broad = isBroadFeature(entry.name, box, baseW, baseH) || isBroadFeature(item.t, box, baseW, baseH);
     const m = latLonToMercator(entry.lat, entry.lon);
     pairs.push({
       name: entry.name,
       src: { x: m.x, y: m.y },
-      dst: { x: b.cx * sx, y: b.cy * sy }
+      dst: { x: box.cx, y: box.cy },
+      weight: broad ? 0.25 : 1
     });
   }
 
-  const maxTol = Math.max(45, Math.max(baseW, baseH) * 0.055);
-  const fit = estimateSimilarityTransform(pairs, {
+  const maxTol = Math.max(32, Math.max(baseW, baseH) * 0.042);
+  const fit = estimateBestTransform(pairs, {
     maxTol,
     maxRotDeg: 28,
     minScale: 500,
-    maxScale: 20_000_000
+    maxScale: 20_000_000,
+    allowAffine: true
   });
   if (!fit) {
     return {
       ok: false,
-      reason: 'No se reconocieron suficientes lugares conocidos en este mapa. Elige una región o usa Calibrar 2 pts.'
+      reason: 'No se reconocieron suficientes lugares conocidos en este mapa. Elige una región o usa 📍 2 pts / 📐 3 pts.'
     };
   }
 
@@ -544,9 +897,14 @@ export function autoAlignModernMap(baseMap, baseW, baseH) {
     ok: true,
     grid,
     transform,
+    kind: fit.kind,
     inlierCount: fit.inlierCount,
     matchedNames: fit.matchedNames,
-    rmsError: fit.rmsError
+    rmsError: fit.rmsError,
+    rotDeg: fit.rotDeg,
+    scaleX: fit.scaleX,
+    scaleY: fit.scaleY,
+    skewDeg: fit.skewDeg
   };
 }
 
@@ -563,12 +921,13 @@ export function buildRegionalModernGrid(regionKey, baseW, baseH) {
   const scale = Math.min(baseW / boxW, baseH / boxH);
   const cx = (tl.x + br.x) / 2;
   const cy = (tl.y + br.y) / 2;
-  const mercToBase = {
-    scale,
+  const mercToBase = composeAffine({
+    scaleX: scale,
+    scaleY: scale,
     rotDeg: 0,
     tx: baseW / 2 - cx * scale,
     ty: baseH / 2 - cy * scale
-  };
+  });
   return buildGridFromMercatorBox(tl.x, tl.y, br.x, br.y, baseW, baseH, mercToBase);
 }
 
@@ -663,8 +1022,10 @@ export function loadSavedOverlayAlignment(baseId, overlayKey) {
     const raw = localStorage.getItem(alignStorageKey(baseId, overlayKey));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed || !Number.isFinite(parsed.scale)) return null;
-    return parsed;
+    if (!parsed) return null;
+    const hasAffine = Number.isFinite(parsed.a) && Number.isFinite(parsed.d);
+    if (!hasAffine && !Number.isFinite(parsed.scale)) return null;
+    return { ...parsed, ...normalizeTransform(parsed) };
   } catch {
     return null;
   }

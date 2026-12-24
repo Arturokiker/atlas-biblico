@@ -85,140 +85,287 @@ function median(values) {
 }
 
 /**
- * Calcula la geometría exacta de unión de 2–8 partes (tira vertical, horizontal o cuadrícula 2×2).
+ * Calcula la geometría exacta de unión de partes (tira vertical, horizontal o cuadrícula C×F).
+ * Admite celdas vacías (`{ empty: true }`) en cuadrícula y escala individual (`scale`) por parte.
  * Función pura (sin DOM) reutilizable para vista previa, renderizado final y pruebas unitarias.
  */
 export function computeStitchLayout(parts, options = {}) {
   const list = Array.isArray(parts) ? parts : [];
   if (list.length === 0) {
-    return { outW: 0, outH: 0, finalScale: 1, placements: [], seamLines: [] };
+    return { outW: 0, outH: 0, finalScale: 1, placements: [], seamLines: [], aspectMismatch: null };
   }
 
-  const layout =
-    options.layout === 'horizontal' || options.layout === 'grid2x2' ? options.layout : 'vertical';
+  let layout = options.layout;
+  let cols = Math.max(2, Math.min(5, Math.round(Number(options.cols) || 2)));
+  let rows = Math.max(2, Math.min(6, Math.round(Number(options.rows) || 2)));
+  if (layout === 'grid2x2') {
+    layout = 'grid';
+    cols = 2;
+    rows = 2;
+  } else if (layout !== 'horizontal' && layout !== 'grid') {
+    layout = 'vertical';
+  }
+
   const equalize = options.equalize !== false;
   const seams = Array.isArray(options.seams) ? options.seams : [];
-  const maxDim = Math.max(512, Number(options.maxDim) || 8192);
-  const maxPixels = Math.max(500_000, Number(options.maxPixels) || 18_000_000);
+  const maxDim = Math.max(512, Number(options.maxDim) || 10000);
+  const maxPixels = Math.max(500_000, Number(options.maxPixels) || 22_000_000);
 
-  const cropped = list.map((p) => clampCrop(p.natW, p.natH, p.crop));
-  const raw = [];
+  const cells = list.map((p) => {
+    if (!p || p.empty || !p.natW || !p.natH) return { empty: true };
+    const userScale = Math.max(0.1, Math.min(5, Number(p.scale) || 1));
+    return { ...clampCrop(p.natW, p.natH, p.crop), userScale, empty: false };
+  });
+
+  const populated = cells.filter((c) => !c.empty);
+  if (populated.length === 0) {
+    return { outW: 0, outH: 0, finalScale: 1, placements: cells.map(() => ({ empty: true })), seamLines: [], aspectMismatch: null };
+  }
+
+  const raw = new Array(cells.length);
   const rawSeams = [];
+  let aspectMismatch = null;
 
-  if (layout === 'grid2x2' && cropped.length >= 4) {
-    const c0 = cropped[0];
-    const c1 = cropped[1];
-    const c2 = cropped[2];
-    const c3 = cropped[3];
-    const seamTop = seams[0] || { overlap: 0, offset: 0 };
-    const seamBot = seams[1] || { overlap: 0, offset: 0 };
-    const seamMid = seams[2] || { overlap: 0, offset: 0 };
+  if (layout === 'grid') {
+    const totalSlots = cols * rows;
+    while (cells.length < totalSlots) cells.push({ empty: true });
 
-    const s0 = 1;
-    const dw0 = c0.sw * s0;
-    const dh0 = c0.sh * s0;
-    const s1 = equalize ? dh0 / c1.sh : 1;
-    const dw1 = c1.sw * s1;
-    const dh1 = c1.sh * s1;
+    const fallbackW = median(populated.map((c) => c.sw * c.userScale)) || 1000;
+    const fallbackH = median(populated.map((c) => c.sh * c.userScale)) || 1000;
 
-    const topOv = Number(seamTop.overlap) || 0;
-    const topOff = Number(seamTop.offset) || 0;
-    const x0 = 0;
-    const y0 = 0;
-    const x1 = dw0 - topOv;
-    const y1 = topOff;
+    const colRefW = [];
+    for (let c = 0; c < cols; c++) {
+      const colPop = [];
+      for (let r = 0; r < rows; r++) {
+        const cell = cells[r * cols + c];
+        if (cell && !cell.empty) colPop.push(cell.sw * cell.userScale);
+      }
+      colRefW.push(colPop.length ? median(colPop) : fallbackW);
+    }
 
-    const row0MinX = Math.min(x0, x1);
-    const row0MaxX = Math.max(x0 + dw0, x1 + dw1);
-    const row0MaxY = Math.max(y0 + dh0, y1 + dh1);
-    const row0W = Math.max(1, row0MaxX - row0MinX);
+    const rowRefH = [];
+    for (let r = 0; r < rows; r++) {
+      const rowPop = [];
+      for (let c = 0; c < cols; c++) {
+        const cell = cells[r * cols + c];
+        if (cell && !cell.empty) rowPop.push(cell);
+      }
+      if (rowPop.length === 0) {
+        rowRefH.push(fallbackH);
+      } else if (equalize) {
+        rowRefH.push(Math.max(...rowPop.map((x) => x.sh)));
+      } else {
+        rowRefH.push(median(rowPop.map((x) => x.sh * x.userScale)));
+      }
+    }
 
-    const botOv = Number(seamBot.overlap) || 0;
-    const botOff = Number(seamBot.offset) || 0;
-    const midOv = Number(seamMid.overlap) || 0;
-    const midOff = Number(seamMid.offset) || 0;
+    const rowLayouts = [];
+    let row0W = 0;
 
-    let s2 = 1;
-    let s3 = equalize ? c2.sh / c3.sh : 1;
-    const dw2p = c2.sw * s2;
-    const dw3p = c3.sw * s3;
-    const pMinX = Math.min(0, dw2p - botOv);
-    const pMaxX = Math.max(dw2p, dw2p - botOv + dw3p);
-    const row1Wp = Math.max(1, pMaxX - pMinX);
+    for (let r = 0; r < rows; r++) {
+      const rowCells = [];
+      const rowHSeams = [];
+      let curX = 0;
+      let curY = 0;
+      let prevDw = 0;
 
-    const rowScale = equalize ? row0W / row1Wp : 1;
-    s2 *= rowScale;
-    s3 *= rowScale;
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        const cell = cells[idx] || { empty: true };
+        let dw;
+        let dh;
+        let partScale = 1;
+        if (!cell.empty) {
+          const eqS = equalize ? rowRefH[r] / cell.sh : 1;
+          partScale = eqS * cell.userScale;
+          dw = cell.sw * partScale;
+          dh = cell.sh * partScale;
+        } else {
+          dw = colRefW[c];
+          dh = equalize ? rowRefH[r] : fallbackH;
+        }
 
-    const dw2 = c2.sw * s2;
-    const dh2 = c2.sh * s2;
-    const dw3 = c3.sw * s3;
-    const dh3 = c3.sh * s3;
+        if (c === 0) {
+          curX = 0;
+          curY = 0;
+        } else {
+          const hSeamIdx = r * (cols - 1) + (c - 1);
+          const seam = seams[hSeamIdx] || { overlap: 0, offset: 0 };
+          const ov = Number(seam.overlap) || 0;
+          const off = Number(seam.offset) || 0;
+          curX = curX + prevDw - ov;
+          curY = curY + off;
+          rowHSeams.push({
+            pos: curX,
+            start: Math.min(rowCells[c - 1].y, curY),
+            end: Math.max(rowCells[c - 1].y + rowCells[c - 1].dh, curY + dh)
+          });
+        }
+        prevDw = dw;
+        rowCells.push({ idx, cell, x: curX, y: curY, dw, dh, partScale });
+      }
 
-    const x2 = row0MinX + midOff - pMinX * rowScale;
-    const y2 = row0MaxY - midOv;
-    const x3 = x2 + dw2 - botOv * rowScale;
-    const y3 = y2 + botOff * rowScale;
+      let rMinX = Math.min(...rowCells.map((rc) => rc.x));
+      let rMaxX = Math.max(...rowCells.map((rc) => rc.x + rc.dw));
+      let rMinY = Math.min(...rowCells.map((rc) => rc.y));
+      let rMaxY = Math.max(...rowCells.map((rc) => rc.y + rc.dh));
+      let rW = Math.max(1, rMaxX - rMinX);
 
-    raw.push(
-      { ...c0, rawX: x0, rawY: y0, dw: dw0, dh: dh0, partScale: s0 },
-      { ...c1, rawX: x1, rawY: y1, dw: dw1, dh: dh1, partScale: s1 },
-      { ...c2, rawX: x2, rawY: y2, dw: dw2, dh: dh2, partScale: s2 },
-      { ...c3, rawX: x3, rawY: y3, dw: dw3, dh: dh3, partScale: s3 }
-    );
-    rawSeams.push(
-      { axis: 'vertical-line', pos: x1, start: Math.min(y0, y1), end: Math.max(y0 + dh0, y1 + dh1) },
-      { axis: 'vertical-line', pos: x3, start: Math.min(y2, y3), end: Math.max(y2 + dh2, y3 + dh3) },
-      { axis: 'horizontal-line', pos: y2, start: Math.min(row0MinX, x2), end: Math.max(row0MaxX, x3 + dw3) }
-    );
+      let rowScale = 1;
+      if (r === 0) {
+        row0W = rW;
+      } else if (equalize && row0W > 0) {
+        rowScale = Math.max(0.5, Math.min(2.0, row0W / rW));
+      }
+
+      if (rowScale !== 1) {
+        for (const rc of rowCells) {
+          rc.x *= rowScale;
+          rc.y *= rowScale;
+          rc.dw *= rowScale;
+          rc.dh *= rowScale;
+          rc.partScale *= rowScale;
+        }
+        for (const hs of rowHSeams) {
+          hs.pos *= rowScale;
+          hs.start *= rowScale;
+          hs.end *= rowScale;
+        }
+        rMinX *= rowScale;
+        rMaxX *= rowScale;
+        rMinY *= rowScale;
+        rMaxY *= rowScale;
+      }
+
+      rowLayouts.push({ r, rowCells, rowHSeams, rMinX, rMaxX, rMinY, rMaxY });
+    }
+
+    let prevRowMinX = 0;
+    let prevRowMaxX = 0;
+    let prevRowMaxY = 0;
+
+    for (let r = 0; r < rows; r++) {
+      const rl = rowLayouts[r];
+      let xOff = 0;
+      let yOff = 0;
+      if (r > 0) {
+        const vSeamIdx = rows * (cols - 1) + (r - 1);
+        const vSeam = seams[vSeamIdx] || { overlap: 0, offset: 0 };
+        const ov = Number(vSeam.overlap) || 0;
+        const off = Number(vSeam.offset) || 0;
+        xOff = prevRowMinX + off - rl.rMinX;
+        yOff = prevRowMaxY - ov - rl.rMinY;
+        rawSeams.push({
+          axis: 'horizontal-line',
+          pos: yOff + rl.rMinY,
+          start: Math.min(prevRowMinX, xOff + rl.rMinX),
+          end: Math.max(prevRowMaxX, xOff + rl.rMaxX)
+        });
+      }
+
+      for (const rc of rl.rowCells) {
+        if (rc.idx < list.length) {
+          raw[rc.idx] = rc.cell.empty
+            ? { empty: true }
+            : {
+                ...rc.cell,
+                rawX: rc.x + xOff,
+                rawY: rc.y + yOff,
+                dw: rc.dw,
+                dh: rc.dh,
+                partScale: rc.partScale
+              };
+        }
+      }
+      for (const hs of rl.rowHSeams) {
+        rawSeams.push({
+          axis: 'vertical-line',
+          pos: hs.pos + xOff,
+          start: hs.start + yOff,
+          end: hs.end + yOff
+        });
+      }
+
+      prevRowMinX = rl.rMinX + xOff;
+      prevRowMaxX = rl.rMaxX + xOff;
+      prevRowMaxY = rl.rMaxY + yOff;
+    }
   } else if (layout === 'horizontal') {
-    const targetH = equalize ? Math.max(...cropped.map((c) => c.sh)) : 0;
-    for (let i = 0; i < cropped.length; i++) {
-      const c = cropped[i];
-      const partScale = equalize ? targetH / c.sh : 1;
+    const heights = populated.map((c) => c.sh);
+    const maxH = Math.max(...heights);
+    const minH = Math.min(...heights);
+    if (equalize && maxH / Math.max(1, minH) > 1.35) {
+      aspectMismatch = { axis: 'alto', ratio: Number((maxH / Math.max(1, minH)).toFixed(2)) };
+    }
+    let prev = null;
+    let seamIdx = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (c.empty) {
+        raw[i] = { empty: true };
+        continue;
+      }
+      const baseScale = equalize ? maxH / c.sh : 1;
+      const partScale = baseScale * c.userScale;
       const dw = c.sw * partScale;
       const dh = c.sh * partScale;
-      if (i === 0) {
-        raw.push({ ...c, rawX: 0, rawY: 0, dw, dh, partScale });
+      if (!prev) {
+        prev = { ...c, rawX: 0, rawY: 0, dw, dh, partScale };
+        raw[i] = prev;
       } else {
-        const prev = raw[i - 1];
-        const seam = seams[i - 1] || { overlap: 0, offset: 0 };
+        const seam = seams[seamIdx++] || { overlap: 0, offset: 0 };
         const ov = Number(seam.overlap) || 0;
         const off = Number(seam.offset) || 0;
         const rawX = prev.rawX + prev.dw - ov;
         const rawY = prev.rawY + off;
-        raw.push({ ...c, rawX, rawY, dw, dh, partScale });
+        const cur = { ...c, rawX, rawY, dw, dh, partScale };
+        raw[i] = cur;
         rawSeams.push({
           axis: 'vertical-line',
           pos: rawX,
           start: Math.min(prev.rawY, rawY),
           end: Math.max(prev.rawY + prev.dh, rawY + dh)
         });
+        prev = cur;
       }
     }
   } else {
-    const targetW = equalize ? Math.max(...cropped.map((c) => c.sw)) : 0;
-    for (let i = 0; i < cropped.length; i++) {
-      const c = cropped[i];
-      const partScale = equalize ? targetW / c.sw : 1;
+    const widths = populated.map((c) => c.sw);
+    const maxW = Math.max(...widths);
+    const minW = Math.min(...widths);
+    if (equalize && maxW / Math.max(1, minW) > 1.35) {
+      aspectMismatch = { axis: 'ancho', ratio: Number((maxW / Math.max(1, minW)).toFixed(2)) };
+    }
+    let prev = null;
+    let seamIdx = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (c.empty) {
+        raw[i] = { empty: true };
+        continue;
+      }
+      const baseScale = equalize ? maxW / c.sw : 1;
+      const partScale = baseScale * c.userScale;
       const dw = c.sw * partScale;
       const dh = c.sh * partScale;
-      if (i === 0) {
-        raw.push({ ...c, rawX: 0, rawY: 0, dw, dh, partScale });
+      if (!prev) {
+        prev = { ...c, rawX: 0, rawY: 0, dw, dh, partScale };
+        raw[i] = prev;
       } else {
-        const prev = raw[i - 1];
-        const seam = seams[i - 1] || { overlap: 0, offset: 0 };
+        const seam = seams[seamIdx++] || { overlap: 0, offset: 0 };
         const ov = Number(seam.overlap) || 0;
         const off = Number(seam.offset) || 0;
         const rawX = prev.rawX + off;
         const rawY = prev.rawY + prev.dh - ov;
-        raw.push({ ...c, rawX, rawY, dw, dh, partScale });
+        const cur = { ...c, rawX, rawY, dw, dh, partScale };
+        raw[i] = cur;
         rawSeams.push({
           axis: 'horizontal-line',
           pos: rawY,
           start: Math.min(prev.rawX, rawX),
           end: Math.max(prev.rawX + prev.dw, rawX + dw)
         });
+        prev = cur;
       }
     }
   }
@@ -228,6 +375,7 @@ export function computeStitchLayout(parts, options = {}) {
   let maxX = -Infinity;
   let maxY = -Infinity;
   for (const r of raw) {
+    if (!r || r.empty) continue;
     if (r.rawX < minX) minX = r.rawX;
     if (r.rawY < minY) minY = r.rawY;
     if (r.rawX + r.dw > maxX) maxX = r.rawX + r.dw;
@@ -245,24 +393,28 @@ export function computeStitchLayout(parts, options = {}) {
   const outW = Math.max(1, Math.round(unclampedW * finalScale));
   const outH = Math.max(1, Math.round(unclampedH * finalScale));
 
-  const placements = raw.map((r) => ({
-    sx: r.sx,
-    sy: r.sy,
-    sw: r.sw,
-    sh: r.sh,
-    dx: (r.rawX - minX) * finalScale,
-    dy: (r.rawY - minY) * finalScale,
-    dw: r.dw * finalScale,
-    dh: r.dh * finalScale,
-    totalScaleX: r.partScale * finalScale,
-    totalScaleY: r.partScale * finalScale,
-    natW: r.natW,
-    natH: r.natH,
-    croppedLeft: r.croppedLeft,
-    croppedTop: r.croppedTop,
-    croppedRight: r.croppedRight,
-    croppedBottom: r.croppedBottom
-  }));
+  const placements = raw.map((r) => {
+    if (!r || r.empty) return { empty: true };
+    return {
+      empty: false,
+      sx: r.sx,
+      sy: r.sy,
+      sw: r.sw,
+      sh: r.sh,
+      dx: (r.rawX - minX) * finalScale,
+      dy: (r.rawY - minY) * finalScale,
+      dw: r.dw * finalScale,
+      dh: r.dh * finalScale,
+      totalScaleX: r.partScale * finalScale,
+      totalScaleY: r.partScale * finalScale,
+      natW: r.natW,
+      natH: r.natH,
+      croppedLeft: r.croppedLeft,
+      croppedTop: r.croppedTop,
+      croppedRight: r.croppedRight,
+      croppedBottom: r.croppedBottom
+    };
+  });
 
   const seamLines = rawSeams.map((s) =>
     s.axis === 'horizontal-line'
@@ -280,7 +432,7 @@ export function computeStitchLayout(parts, options = {}) {
         }
   );
 
-  return { outW, outH, finalScale, placements, seamLines };
+  return { outW, outH, finalScale, placements, seamLines, aspectMismatch };
 }
 
 /**
@@ -295,6 +447,7 @@ export function mergeStitchedLabels(parts, layoutResult) {
   for (let i = 0; i < parts.length && i < placements.length; i++) {
     const part = parts[i];
     const p = placements[i];
+    if (!part || part.empty || !p || p.empty) continue;
     const data = Array.isArray(part?.data) ? part.data : [];
     const natW = Number(part?.natW) || p.natW || 1;
     const natH = Number(part?.natH) || p.natH || 1;
@@ -673,7 +826,9 @@ function canvasToJpegBlob(canvas, quality = 0.9) {
 
 export function createStitcher(container, { getMaps, getUser, toast, onMapSaved, onOpenLocalImages }) {
   const state = {
-    layout: 'vertical',
+    layout: 'vertical', // 'vertical' | 'grid' | 'horizontal'
+    cols: 2,
+    rows: 2,
     equalize: true,
     ghostSeams: true,
     showLabels: true,
@@ -691,14 +846,14 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
     openCropIdx: -1
   };
 
-  const loadedCache = new Map(); // mapId -> { img, natW, natH, url }
+  const loadedCache = new Map(); // mapId -> { img, natW, natH, map, missing }
 
   container.innerHTML = `
     <div class="stitch-view">
       <aside class="stitch-controls">
         <div class="stitch-head">
           <h2>Unir mapas</h2>
-          <p>Junta de 2 a 8 partes escaneadas (ej. las 4 páginas de <em>Perspicacia</em>) en un solo mapa continuo. Todo se procesa localmente (0 MB en la nube).</p>
+          <p>Junta tiras o cuadrículas de cualquier tamaño (ej. 2×2, 2×3, 3×4…) en un solo mapa continuo. Todo se procesa localmente (0 MB en la nube).</p>
         </div>
 
         <div class="stitch-scroll">
@@ -706,9 +861,42 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
             <label class="stitch-label">Disposición</label>
             <div class="seg-group" id="st-layout-group">
               <button type="button" class="seg-btn active" data-layout="vertical">↕ Vertical</button>
-              <button type="button" class="seg-btn" data-layout="grid2x2">⊞ 2×2</button>
+              <button type="button" class="seg-btn" data-layout="grid">⊞ Cuadrícula</button>
               <button type="button" class="seg-btn" data-layout="horizontal">↔ Horizontal</button>
             </div>
+            <div id="st-grid-opts" class="stitch-grid-opts" style="display:none;">
+              <div class="stitch-grid-dims">
+                <label>Columnas
+                  <select id="st-cols">
+                    <option value="2">2</option>
+                    <option value="3">3</option>
+                    <option value="4">4</option>
+                    <option value="5">5</option>
+                  </select>
+                </label>
+                <label>Filas
+                  <select id="st-rows">
+                    <option value="2">2</option>
+                    <option value="3">3</option>
+                    <option value="4">4</option>
+                    <option value="5">5</option>
+                    <option value="6">6</option>
+                  </select>
+                </label>
+              </div>
+              <div class="stitch-preset-chips" id="st-grid-presets">
+                <button type="button" data-cols="2" data-rows="2">2×2</button>
+                <button type="button" data-cols="2" data-rows="3">2×3</button>
+                <button type="button" data-cols="2" data-rows="4">2×4</button>
+                <button type="button" data-cols="3" data-rows="2">3×2</button>
+                <button type="button" data-cols="3" data-rows="3">3×3</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="st-mismatch-banner" class="stitch-warn-banner" style="display:none;">
+            <span id="st-mismatch-text"></span>
+            <button type="button" class="btn-secondary stitch-xs-btn" id="st-btn-disable-eq">Desactivar igualado</button>
           </div>
 
           <div class="stitch-section">
@@ -780,7 +968,7 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
             <div style="font-size:2rem;opacity:0.65;">⊞</div>
             <div style="font-family:var(--font-serif);font-size:1.45rem;">Une varios pantallazos en un solo mapa</div>
             <div style="font-size:0.86rem;max-width:360px;opacity:0.8;">
-              Elige las partes escaneadas en la columna izquierda, recorta márgenes si traen encabezados o números de página, y alinea cada unión con precisión.
+              Elige las partes escaneadas en la columna izquierda, usa <strong>✂/⚙</strong> para ajustar escala individual o recortar márgenes, y alinea cada unión con precisión.
             </div>
           </div>
           <div class="canvas-world" id="st-world" style="display:none;">
@@ -797,6 +985,13 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
   `;
 
   const layoutGroup = container.querySelector('#st-layout-group');
+  const gridOptsEl = container.querySelector('#st-grid-opts');
+  const colsSel = container.querySelector('#st-cols');
+  const rowsSel = container.querySelector('#st-rows');
+  const gridPresetsEl = container.querySelector('#st-grid-presets');
+  const mismatchBanner = container.querySelector('#st-mismatch-banner');
+  const mismatchText = container.querySelector('#st-mismatch-text');
+  const btnDisableEq = container.querySelector('#st-btn-disable-eq');
   const btnAdd = container.querySelector('#st-btn-add');
   const partsListEl = container.querySelector('#st-parts-list');
   const seamsSection = container.querySelector('#st-seams-section');
@@ -822,14 +1017,21 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
   const labelsLayer = container.querySelector('#st-labels-layer');
   const zoomBadge = container.querySelector('#st-zoom-badge');
 
-  let lastLayout = { outW: 0, outH: 0, finalScale: 1, placements: [], seamLines: [] };
+  let lastLayout = { outW: 0, outH: 0, finalScale: 1, placements: [], seamLines: [], aspectMismatch: null };
   let lastMergedLabels = [];
   let previewScale = 1;
 
+  const newPart = (mapId = '') => ({
+    mapId,
+    crop: { top: 0, bottom: 0, left: 0, right: 0 },
+    scale: 1
+  });
+
   function ensureSeamsShape() {
-    if (state.layout === 'grid2x2') {
-      while (state.seams.length < 3) state.seams.push({ overlap: 0, offset: 0 });
-      state.seams.length = 3;
+    if (state.layout === 'grid') {
+      const needed = state.rows * (state.cols - 1) + (state.rows - 1);
+      while (state.seams.length < needed) state.seams.push({ overlap: 0, offset: 0 });
+      state.seams.length = needed;
     } else {
       const needed = Math.max(0, state.parts.length - 1);
       while (state.seams.length < needed) state.seams.push({ overlap: 0, offset: 0 });
@@ -837,25 +1039,21 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
     }
   }
 
-  function ensureInitialParts() {
+  function ensurePartsForLayout() {
     const maps = getMaps();
     if (state.parts.length === 0 && maps.length >= 2) {
-      state.parts.push(
-        { mapId: maps[0].id, crop: { top: 0, bottom: 0, left: 0, right: 0 } },
-        { mapId: maps[1].id, crop: { top: 0, bottom: 0, left: 0, right: 0 } }
-      );
-      ensureSeamsShape();
-    } else if (state.layout === 'grid2x2') {
-      while (state.parts.length < 4) {
-        const nextMap = maps[state.parts.length % Math.max(1, maps.length)];
-        state.parts.push({
-          mapId: nextMap ? nextMap.id : '',
-          crop: { top: 0, bottom: 0, left: 0, right: 0 }
-        });
-      }
-      if (state.parts.length > 4) state.parts.length = 4;
-      ensureSeamsShape();
+      state.parts.push(newPart(maps[0].id), newPart(maps[1].id));
     }
+    if (state.layout === 'grid') {
+      const total = state.cols * state.rows;
+      while (state.parts.length < total) state.parts.push(newPart(''));
+      if (state.parts.length > total) state.parts.length = total;
+    }
+    for (const p of state.parts) {
+      if (!p.crop) p.crop = { top: 0, bottom: 0, left: 0, right: 0 };
+      if (!Number.isFinite(p.scale) || p.scale <= 0) p.scale = 1;
+    }
+    ensureSeamsShape();
   }
 
   async function ensurePartLoaded(mapId) {
@@ -901,36 +1099,40 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
     applyTransform();
   }
 
-  function getActiveLoadedParts() {
+  function getActivePartsArray() {
     const maps = getMaps();
-    const out = [];
-    for (const part of state.parts) {
+    const out = state.parts.map((part) => {
+      if (!part.mapId) return { empty: true };
       const map = maps.find((m) => m.id === part.mapId);
-      const cached = part.mapId ? loadedCache.get(part.mapId) : null;
-      if (!map || !cached || cached.missing || !cached.img) return null;
-      out.push({
+      const cached = loadedCache.get(part.mapId);
+      if (!map || !cached || cached.missing || !cached.img) return { empty: true, missing: Boolean(cached?.missing) };
+      return {
         ...part,
+        empty: false,
         map,
         img: cached.img,
         natW: cached.natW,
         natH: cached.natH,
         refW: map.refW || cached.natW,
         refH: map.refH || cached.natH,
-        data: map.data || []
-      });
-    }
-    if (state.layout === 'grid2x2' && out.length < 4) return null;
-    if (out.length < 2) return null;
+        data: map.data || [],
+        scale: Number(part.scale) || 1
+      };
+    });
+    const populatedCount = out.filter((x) => !x.empty).length;
+    if (populatedCount < 2) return null;
+    if (state.layout !== 'grid' && out.some((x) => x.empty)) return null;
     return out;
   }
 
   function renderPreviewCanvas({ refit = false } = {}) {
-    const active = getActiveLoadedParts();
+    const active = getActivePartsArray();
     if (!active) {
       emptyEl.style.display = 'flex';
       worldEl.style.display = 'none';
       zoomBadge.style.display = 'none';
-      statsPill.textContent = 'Vincula o elige las imágenes para ver la vista previa';
+      mismatchBanner.style.display = 'none';
+      statsPill.textContent = 'Elige y vincula al menos 2 mapas';
       btnSave.disabled = true;
       btnDownload.disabled = true;
       return;
@@ -941,12 +1143,21 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
 
     lastLayout = computeStitchLayout(active, {
       layout: state.layout,
+      cols: state.cols,
+      rows: state.rows,
       equalize: state.equalize,
       seams: state.seams,
-      maxDim: 8192,
-      maxPixels: 18_000_000
+      maxDim: 10000,
+      maxPixels: 22_000_000
     });
     lastMergedLabels = mergeStitchedLabels(active, lastLayout);
+
+    if (lastLayout.aspectMismatch) {
+      mismatchText.textContent = `⚠ Las partes tienen distinto ${lastLayout.aspectMismatch.axis} (${lastLayout.aspectMismatch.ratio}×). Igualarlas puede agrandar demasiado la parte pequeña.`;
+      mismatchBanner.style.display = 'flex';
+    } else {
+      mismatchBanner.style.display = 'none';
+    }
 
     // Vista previa ligera (máximo 1800 px) para ajuste fluido de sliders
     const prevMax = 1800;
@@ -965,9 +1176,11 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
+    let drawnIdx = 0;
     lastLayout.placements.forEach((p, idx) => {
+      if (!p || p.empty || !active[idx] || active[idx].empty || !active[idx].img) return;
       ctx.save();
-      if (state.ghostSeams && idx > 0) ctx.globalAlpha = 0.58;
+      if (state.ghostSeams && drawnIdx > 0) ctx.globalAlpha = 0.58;
       ctx.drawImage(
         active[idx].img,
         p.sx,
@@ -980,6 +1193,7 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
         p.dh * previewScale
       );
       ctx.restore();
+      drawnIdx++;
     });
 
     // Líneas punteadas de unión
@@ -1010,7 +1224,7 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
     labelsLayer.innerHTML = '';
     if (state.showLabels) {
       const frag = document.createDocumentFragment();
-      for (const l of lastMergedLabels.slice(0, 600)) {
+      for (const l of lastMergedLabels.slice(0, 700)) {
         const b = getBox(l.c);
         const tag = document.createElement('div');
         tag.className = 'editor-tag';
@@ -1034,40 +1248,53 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
 
   function renderPartsUI() {
     const maps = getMaps();
-    const slotNames2x2 = ['Sup-Izq (1)', 'Sup-Der (2)', 'Inf-Izq (3)', 'Inf-Der (4)'];
+    gridOptsEl.style.display = state.layout === 'grid' ? 'flex' : 'none';
+    colsSel.value = String(state.cols);
+    rowsSel.value = String(state.rows);
+    gridPresetsEl.querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.cols) === state.cols && Number(b.dataset.rows) === state.rows);
+    });
 
-    btnAdd.style.display = state.layout === 'grid2x2' ? 'none' : 'inline-flex';
-    btnAdd.disabled = state.parts.length >= 8;
+    btnAdd.style.display = state.layout === 'grid' ? 'none' : 'inline-flex';
+    btnAdd.disabled = state.parts.length >= 12;
 
     partsListEl.innerHTML = state.parts
       .map((part, idx) => {
         const cached = part.mapId ? loadedCache.get(part.mapId) : null;
         const map = maps.find((m) => m.id === part.mapId);
-        const slotTitle =
-          state.layout === 'grid2x2' ? slotNames2x2[idx] || `Parte ${idx + 1}` : `Parte ${idx + 1}`;
+        let slotTitle = `Parte ${idx + 1}`;
+        if (state.layout === 'grid') {
+          const r = Math.floor(idx / state.cols) + 1;
+          const c = (idx % state.cols) + 1;
+          slotTitle = `F${r} · C${c}`;
+        }
+        const scalePct = Math.round((Number(part.scale) || 1) * 100);
+        const scaleTag = scalePct !== 100 ? ` · <strong style="color:var(--sea);">${scalePct}%</strong>` : '';
         const meta = !map
-          ? 'Elige un mapa'
+          ? state.layout === 'grid'
+            ? 'Celda vacía (pendiente)'
+            : 'Elige un mapa'
           : cached?.missing
             ? '<span class="local-status-missing">⚠ Falta imagen local</span>'
             : cached
-              ? `${cached.natW} × ${cached.natH} px · ${map.data?.length || 0} etiq.`
+              ? `${cached.natW} × ${cached.natH} px · ${map.data?.length || 0} etiq.${scaleTag}`
               : 'Cargando...';
         const cropOpen = state.openCropIdx === idx;
         const c = part.crop || { top: 0, bottom: 0, left: 0, right: 0 };
 
         return `
-          <div class="stitch-part-card" data-idx="${idx}">
+          <div class="stitch-part-card ${!map && state.layout === 'grid' ? 'empty-slot' : ''}" data-idx="${idx}">
             <div class="stitch-part-head">
               <span class="stitch-part-badge">${escapeHtml(slotTitle)}</span>
               <div class="stitch-part-actions">
-                ${idx > 0 ? `<button type="button" class="btn-icon stitch-xs" data-act="up" title="Subir">↑</button>` : ''}
-                ${idx < state.parts.length - 1 ? `<button type="button" class="btn-icon stitch-xs" data-act="down" title="Bajar">↓</button>` : ''}
-                <button type="button" class="btn-icon stitch-xs ${cropOpen ? 'active' : ''}" data-act="crop" title="Recortar márgenes">✂</button>
-                ${state.layout !== 'grid2x2' && state.parts.length > 2 ? `<button type="button" class="btn-icon stitch-xs" data-act="remove" title="Quitar">×</button>` : ''}
+                ${idx > 0 ? `<button type="button" class="btn-icon stitch-xs" data-act="up" title="Mover antes">↑</button>` : ''}
+                ${idx < state.parts.length - 1 ? `<button type="button" class="btn-icon stitch-xs" data-act="down" title="Mover después">↓</button>` : ''}
+                <button type="button" class="btn-icon stitch-xs ${cropOpen ? 'active' : ''}" data-act="crop" title="Escala individual y recorte de márgenes">✂/⚙</button>
+                ${state.layout !== 'grid' && state.parts.length > 2 ? `<button type="button" class="btn-icon stitch-xs" data-act="remove" title="Quitar">×</button>` : ''}
               </div>
             </div>
             <select class="stitch-part-select" data-idx="${idx}">
-              <option value="">— Selecciona un mapa —</option>
+              <option value="">${state.layout === 'grid' ? '— Vacío (pendiente) —' : '— Selecciona un mapa —'}</option>
               ${maps
                 .map(
                   (m) =>
@@ -1081,11 +1308,23 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
             </div>
             ${
               cropOpen
-                ? `<div class="stitch-crop-grid">
-                    <label>Arriba <input type="number" min="0" step="2" data-crop="top" value="${c.top || 0}"></label>
-                    <label>Abajo <input type="number" min="0" step="2" data-crop="bottom" value="${c.bottom || 0}"></label>
-                    <label>Izq. <input type="number" min="0" step="2" data-crop="left" value="${c.left || 0}"></label>
-                    <label>Der. <input type="number" min="0" step="2" data-crop="right" value="${c.right || 0}"></label>
+                ? `<div class="stitch-part-tune">
+                    <div class="stitch-slider-row">
+                      <span>Escala</span>
+                      <input type="range" min="25" max="250" step="1" data-scale-rng="${idx}" value="${scalePct}">
+                      <input type="number" class="stitch-num" min="10" max="500" step="1" data-scale-num="${idx}" value="${scalePct}">
+                    </div>
+                    <div class="compare-quick" style="justify-content:flex-end;">
+                      <button type="button" data-qscale="50">50%</button>
+                      <button type="button" data-qscale="100">100%</button>
+                      <button type="button" data-qscale="200">200%</button>
+                    </div>
+                    <div class="stitch-crop-grid">
+                      <label>Arriba <input type="number" min="0" step="2" data-crop="top" value="${c.top || 0}"></label>
+                      <label>Abajo <input type="number" min="0" step="2" data-crop="bottom" value="${c.bottom || 0}"></label>
+                      <label>Izq. <input type="number" min="0" step="2" data-crop="left" value="${c.left || 0}"></label>
+                      <label>Der. <input type="number" min="0" step="2" data-crop="right" value="${c.right || 0}"></label>
+                    </div>
                   </div>`
                 : ''
             }
@@ -1099,6 +1338,7 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
         const idx = Number(sel.dataset.idx);
         state.parts[idx].mapId = sel.value;
         state.parts[idx].crop = { top: 0, bottom: 0, left: 0, right: 0 };
+        state.parts[idx].scale = 1;
         if (sel.value) await ensurePartLoaded(sel.value);
         renderPartsUI();
         renderSeamsUI();
@@ -1137,6 +1377,22 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
         });
       });
 
+      const applyScalePct = (pct) => {
+        const clamped = Math.max(10, Math.min(500, Math.round(Number(pct) || 100)));
+        state.parts[idx].scale = clamped / 100;
+        const rng = card.querySelector(`[data-scale-rng="${idx}"]`);
+        const num = card.querySelector(`[data-scale-num="${idx}"]`);
+        if (rng) rng.value = String(Math.max(25, Math.min(250, clamped)));
+        if (num) num.value = String(clamped);
+        renderPreviewCanvas({ refit: false });
+      };
+
+      card.querySelector(`[data-scale-rng="${idx}"]`)?.addEventListener('input', (e) => applyScalePct(e.target.value));
+      card.querySelector(`[data-scale-num="${idx}"]`)?.addEventListener('input', (e) => applyScalePct(e.target.value));
+      card.querySelectorAll('[data-qscale]').forEach((b) => {
+        b.addEventListener('click', () => applyScalePct(b.dataset.qscale));
+      });
+
       card.querySelectorAll('input[data-crop]').forEach((inp) => {
         inp.addEventListener('input', () => {
           const side = inp.dataset.crop;
@@ -1149,19 +1405,58 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
 
   function renderSeamsUI() {
     ensureSeamsShape();
-    const seamDefs =
-      state.layout === 'grid2x2'
-        ? [
-            { idx: 0, label: 'Sup-Izq ↔ Sup-Der', axis: 'horizontal', pair: [0, 1] },
-            { idx: 1, label: 'Inf-Izq ↔ Inf-Der', axis: 'horizontal', pair: [2, 3] },
-            { idx: 2, label: 'Fila Sup. ↔ Fila Inf.', axis: 'vertical', pair: [0, 2] }
-          ]
-        : state.seams.map((_, i) => ({
-            idx: i,
-            label: `Parte ${i + 1} ↔ Parte ${i + 2}`,
-            axis: state.layout === 'horizontal' ? 'horizontal' : 'vertical',
-            pair: [i, i + 1]
-          }));
+    const hasMapAt = (idx) => Boolean(state.parts[idx]?.mapId);
+    let seamDefs = [];
+
+    if (state.layout === 'grid') {
+      for (let r = 0; r < state.rows; r++) {
+        for (let c = 0; c < state.cols - 1; c++) {
+          const idxA = r * state.cols + c;
+          const idxB = r * state.cols + (c + 1);
+          if (!hasMapAt(idxA) || !hasMapAt(idxB)) continue;
+          seamDefs.push({
+            idx: r * (state.cols - 1) + c,
+            label: `F${r + 1}·C${c + 1} ↔ F${r + 1}·C${c + 2}`,
+            axis: 'horizontal',
+            pair: [idxA, idxB]
+          });
+        }
+      }
+      for (let r = 0; r < state.rows - 1; r++) {
+        let aIdx = -1;
+        let bIdx = -1;
+        for (let c = 0; c < state.cols; c++) {
+          const top = r * state.cols + c;
+          const bot = (r + 1) * state.cols + c;
+          if (hasMapAt(top) && hasMapAt(bot)) {
+            aIdx = top;
+            bIdx = bot;
+            break;
+          }
+        }
+        if (aIdx === -1) {
+          for (let c = 0; c < state.cols; c++) {
+            if (aIdx === -1 && hasMapAt(r * state.cols + c)) aIdx = r * state.cols + c;
+            if (bIdx === -1 && hasMapAt((r + 1) * state.cols + c)) bIdx = (r + 1) * state.cols + c;
+          }
+        }
+        if (aIdx !== -1 && bIdx !== -1) {
+          seamDefs.push({
+            idx: state.rows * (state.cols - 1) + r,
+            label: `Fila ${r + 1} ↔ Fila ${r + 2}`,
+            axis: 'vertical',
+            pair: [aIdx, bIdx]
+          });
+        }
+      }
+    } else {
+      seamDefs = state.seams.map((_, i) => ({
+        idx: i,
+        label: `Parte ${i + 1} ↔ Parte ${i + 2}`,
+        axis: state.layout === 'horizontal' ? 'horizontal' : 'vertical',
+        pair: [i, i + 1]
+      }));
+    }
 
     if (seamDefs.length === 0) {
       seamsSection.style.display = 'none';
@@ -1169,9 +1464,22 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
     }
     seamsSection.style.display = 'block';
 
+    // Rangos dinámicos basados en el tamaño real de las imágenes cargadas
+    let maxPartDim = 1200;
+    for (const p of state.parts) {
+      const cached = p.mapId ? loadedCache.get(p.mapId) : null;
+      if (cached && !cached.missing) {
+        maxPartDim = Math.max(maxPartDim, cached.natW || 0, cached.natH || 0);
+      }
+    }
+    const maxOverlap = Math.max(900, Math.round(maxPartDim * 0.75));
+    const maxOffset = Math.max(1200, Math.round(maxPartDim * 1.25));
+
     seamsListEl.innerHTML = seamDefs
       .map((sd) => {
         const s = state.seams[sd.idx] || { overlap: 0, offset: 0 };
+        const ovMax = Math.max(maxOverlap, Math.abs(s.overlap || 0) + 100);
+        const offMax = Math.max(maxOffset, Math.abs(s.offset || 0) + 100);
         return `
           <div class="stitch-seam-card" data-seam="${sd.idx}">
             <div class="stitch-seam-head">
@@ -1180,12 +1488,12 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
             </div>
             <div class="stitch-slider-row">
               <span>Solap.</span>
-              <input type="range" min="0" max="900" step="1" data-field="overlap" value="${s.overlap || 0}">
+              <input type="range" min="0" max="${ovMax}" step="1" data-field="overlap" value="${s.overlap || 0}">
               <input type="number" class="stitch-num" data-num="overlap" value="${s.overlap || 0}">
             </div>
             <div class="stitch-slider-row">
               <span>Desfase</span>
-              <input type="range" min="-400" max="400" step="1" data-field="offset" value="${s.offset || 0}">
+              <input type="range" min="${-offMax}" max="${offMax}" step="1" data-field="offset" value="${s.offset || 0}">
               <input type="number" class="stitch-num" data-num="offset" value="${s.offset || 0}">
             </div>
           </div>
@@ -1201,10 +1509,14 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
         const rng = card.querySelector(`input[data-field="${field}"]`);
         const num = card.querySelector(`input[data-num="${field}"]`);
         if (rng) {
-          if (field === 'overlap' && state.seams[idx][field] > Number(rng.max)) {
-            rng.max = String(state.seams[idx][field] + 200);
+          const curVal = state.seams[idx][field];
+          if (field === 'overlap' && curVal > Number(rng.max)) rng.max = String(curVal + 200);
+          if (field === 'offset' && Math.abs(curVal) > Number(rng.max)) {
+            const m = Math.abs(curVal) + 200;
+            rng.min = String(-m);
+            rng.max = String(m);
           }
-          rng.value = String(state.seams[idx][field]);
+          rng.value = String(curVal);
         }
         if (num) num.value = String(state.seams[idx][field]);
         renderPreviewCanvas({ refit: false });
@@ -1220,8 +1532,8 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
         const axis = btn.dataset.axis;
         const idxA = Number(btn.dataset.a);
         const idxB = Number(btn.dataset.b);
-        const active = getActiveLoadedParts();
-        if (!active || !active[idxA] || !active[idxB]) {
+        const active = getActivePartsArray();
+        if (!active || !active[idxA] || active[idxA].empty || !active[idxB] || active[idxB].empty) {
           toast?.('Primero vincula las imágenes de ambas partes', 'error');
           return;
         }
@@ -1229,20 +1541,14 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
         const partB = active[idxB];
         const cA = clampCrop(partA.natW, partA.natH, partA.crop);
         const cB = clampCrop(partB.natW, partB.natH, partB.crop);
+        const userSA = Number(partA.scale) || 1;
+        const userSB = Number(partB.scale) || 1;
         const target =
           axis === 'horizontal'
             ? Math.max(cA.sh, cB.sh)
             : Math.max(cA.sw, cB.sw);
-        const scaleA = state.equalize
-          ? axis === 'horizontal'
-            ? target / cA.sh
-            : target / cA.sw
-          : 1;
-        const scaleB = state.equalize
-          ? axis === 'horizontal'
-            ? target / cB.sh
-            : target / cB.sw
-          : 1;
+        const scaleA = (state.equalize ? (axis === 'horizontal' ? target / cA.sh : target / cA.sw) : 1) * userSA;
+        const scaleB = (state.equalize ? (axis === 'horizontal' ? target / cB.sh : target / cB.sw) : 1) * userSB;
 
         const byLabels = estimateSeamFromSharedLabels(partA, partB, axis, { scaleA, scaleB });
         if (byLabels) {
@@ -1271,15 +1577,17 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
   }
 
   async function renderFullOutputBlob() {
-    const active = getActiveLoadedParts();
+    const active = getActivePartsArray();
     if (!active) throw new Error('Faltan imágenes locales de una o más partes');
 
     const layoutRes = computeStitchLayout(active, {
       layout: state.layout,
+      cols: state.cols,
+      rows: state.rows,
       equalize: state.equalize,
       seams: state.seams,
-      maxDim: 8192,
-      maxPixels: 18_000_000
+      maxDim: 10000,
+      maxPixels: 22_000_000
     });
     const labels = mergeStitchedLabels(active, layoutRes);
 
@@ -1293,12 +1601,22 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
     ctx.imageSmoothingQuality = 'high';
 
     layoutRes.placements.forEach((p, idx) => {
+      if (!p || p.empty || !active[idx] || active[idx].empty || !active[idx].img) return;
       ctx.drawImage(active[idx].img, p.sx, p.sy, p.sw, p.sh, p.dx, p.dy, p.dw, p.dh);
     });
 
     const blob = await canvasToJpegBlob(outCanvas, 0.9);
-    return { blob, layoutRes, labels, sourceMaps: active.map((a) => a.map) };
+    const sourceMaps = active.filter((a) => !a.empty && a.map).map((a) => a.map);
+    return { blob, layoutRes, labels, sourceMaps };
   }
+
+  const refreshGridLayout = async (refit = true) => {
+    ensurePartsForLayout();
+    await Promise.all(state.parts.map((p) => (p.mapId ? ensurePartLoaded(p.mapId) : null)));
+    renderPartsUI();
+    renderSeamsUI();
+    renderPreviewCanvas({ refit });
+  };
 
   // Eventos principales
   layoutGroup.querySelectorAll('.seg-btn').forEach((btn) => {
@@ -1307,23 +1625,44 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
       layoutGroup.querySelectorAll('.seg-btn').forEach((b) =>
         b.classList.toggle('active', b.dataset.layout === state.layout)
       );
-      ensureInitialParts();
-      Promise.all(state.parts.map((p) => ensurePartLoaded(p.mapId))).then(() => {
-        renderPartsUI();
-        renderSeamsUI();
-        renderPreviewCanvas({ refit: true });
-      });
+      refreshGridLayout(true);
     });
   });
 
+  colsSel.addEventListener('change', () => {
+    state.cols = Math.max(2, Math.min(5, Number(colsSel.value) || 2));
+    state.seams = [];
+    refreshGridLayout(true);
+  });
+
+  rowsSel.addEventListener('change', () => {
+    state.rows = Math.max(2, Math.min(6, Number(rowsSel.value) || 2));
+    state.seams = [];
+    refreshGridLayout(true);
+  });
+
+  gridPresetsEl.querySelectorAll('button').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.cols = Number(btn.dataset.cols) || 2;
+      state.rows = Number(btn.dataset.rows) || 2;
+      state.seams = [];
+      refreshGridLayout(true);
+    });
+  });
+
+  btnDisableEq.addEventListener('click', () => {
+    state.equalize = false;
+    chkEqualize.checked = false;
+    renderSeamsUI();
+    renderPreviewCanvas({ refit: true });
+    toast?.('Igualado automático desactivado — ahora puedes usar Escala (%) por parte', 'info');
+  });
+
   btnAdd.addEventListener('click', async () => {
-    if (state.parts.length >= 8) return;
+    if (state.parts.length >= 12) return;
     const maps = getMaps();
     const unused = maps.find((m) => !state.parts.some((p) => p.mapId === m.id));
-    state.parts.push({
-      mapId: unused ? unused.id : '',
-      crop: { top: 0, bottom: 0, left: 0, right: 0 }
-    });
+    state.parts.push(newPart(unused ? unused.id : ''));
     ensureSeamsShape();
     if (unused) await ensurePartLoaded(unused.id);
     renderPartsUI();
@@ -1517,7 +1856,7 @@ export function createStitcher(container, { getMaps, getUser, toast, onMapSaved,
   return {
     async refreshMaps({ clearCache = false } = {}) {
       if (clearCache) loadedCache.clear();
-      ensureInitialParts();
+      ensurePartsForLayout();
       const maps = getMaps();
       for (const p of state.parts) {
         if (p.mapId && !maps.some((m) => m.id === p.mapId)) {
