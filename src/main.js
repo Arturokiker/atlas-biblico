@@ -13,6 +13,7 @@ import { listLocalImageMeta, openLocalImagesModal } from './localImages.js';
 import { createViewer } from './viewer.js';
 import { createEditor } from './editor.js';
 import { createScanner } from './scanner.js';
+import { createStitcher } from './stitcher.js';
 
 const appEl = document.getElementById('app');
 
@@ -23,6 +24,7 @@ let activeTab = 'search';
 let viewerApi = null;
 let editorApi = null;
 let scannerApi = null;
+let stitcherApi = null;
 
 function ensureToastHost() {
   let host = document.querySelector('.toast-container');
@@ -166,11 +168,14 @@ function setActiveTab(tab) {
   const vSearch = document.getElementById('tab-search');
   const vEditor = document.getElementById('tab-editor');
   const vScanner = document.getElementById('tab-scanner');
+  const vStitch = document.getElementById('tab-stitch');
   if (vSearch) vSearch.style.display = tab === 'search' ? 'flex' : 'none';
   if (vEditor) vEditor.style.display = tab === 'editor' ? 'flex' : 'none';
   if (vScanner) vScanner.style.display = tab === 'scanner' ? 'flex' : 'none';
+  if (vStitch) vStitch.style.display = tab === 'stitch' ? 'flex' : 'none';
   if (tab === 'search') viewerApi?.refreshMaps();
   if (tab === 'editor') editorApi?.refreshMaps();
+  if (tab === 'stitch') stitcherApi?.refreshMaps();
 }
 
 function renderAppShell(user) {
@@ -190,6 +195,7 @@ function renderAppShell(user) {
           <button type="button" class="nav-tab active" data-tab="search">⌕ Buscador</button>
           <button type="button" class="nav-tab" data-tab="editor">⬠ Editor</button>
           <button type="button" class="nav-tab" data-tab="scanner">⬡ Escáner</button>
+          <button type="button" class="nav-tab" data-tab="stitch">⊞ Unir</button>
         </nav>
         <div class="user-area">
           <button type="button" class="topbar-local-btn" id="btn-local-images" title="Gestionar imágenes locales en este dispositivo">📁 Imágenes</button>
@@ -204,6 +210,7 @@ function renderAppShell(user) {
         <div id="tab-search" style="display:flex;flex:1;min-height:0;overflow:hidden;"></div>
         <div id="tab-editor" style="display:none;flex:1;min-height:0;overflow:hidden;"></div>
         <div id="tab-scanner" style="display:none;flex:1;min-height:0;overflow:hidden;"></div>
+        <div id="tab-stitch" style="display:none;flex:1;min-height:0;overflow:hidden;"></div>
       </main>
     </div>
   `;
@@ -225,6 +232,7 @@ function renderAppShell(user) {
     onLocalImagesChanged: () => {
       refreshLocalImagesBadge();
       editorApi?.reloadActiveMap();
+      stitcherApi?.refreshMaps({ clearCache: true });
     }
   });
 
@@ -235,17 +243,31 @@ function renderAppShell(user) {
     onMapsChanged: () => {
       refreshLocalImagesBadge();
       viewerApi?.refreshMaps();
+      stitcherApi?.refreshMaps();
     },
     onOpenLocalImages: openImagesManager,
     onLocalImagesChanged: () => {
       refreshLocalImagesBadge();
       viewerApi?.reloadActiveMap();
+      stitcherApi?.refreshMaps({ clearCache: true });
     }
   });
 
   scannerApi = createScanner(document.getElementById('tab-scanner'), {
     getUser: () => currentUser,
     toast,
+    onMapSaved: (mapId) => {
+      refreshLocalImagesBadge();
+      setActiveTab('editor');
+      setTimeout(() => editorApi?.openMap(mapId), 350);
+    }
+  });
+
+  stitcherApi = createStitcher(document.getElementById('tab-stitch'), {
+    getMaps: () => maps,
+    getUser: () => currentUser,
+    toast,
+    onOpenLocalImages: openImagesManager,
     onMapSaved: (mapId) => {
       refreshLocalImagesBadge();
       setActiveTab('editor');
@@ -268,6 +290,7 @@ watchAuth(async (user) => {
   viewerApi = null;
   editorApi = null;
   scannerApi = null;
+  stitcherApi = null;
 
   if (!user) {
     maps = [];
@@ -312,6 +335,7 @@ watchAuth(async (user) => {
       refreshLocalImagesBadge();
       viewerApi?.refreshMaps();
       editorApi?.refreshMaps();
+      stitcherApi?.refreshMaps();
     },
     (err) => {
       console.error('Firestore subscription error:', err);

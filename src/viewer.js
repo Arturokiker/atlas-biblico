@@ -5,6 +5,20 @@ import {
 } from './search.js';
 import { resolveMapImageUrl } from './firebase.js';
 import { getSuggestedFileName, saveLocalMapImage } from './localImages.js';
+import {
+  REGION_PRESETS,
+  autoAlignModernMap,
+  autoAlignTwoMaps,
+  buildRegionalModernGrid,
+  clearOverlayAlignment,
+  fitTwoPointSimilarity,
+  inverseTransformPoint,
+  loadSavedOverlayAlignment,
+  pivotTransform,
+  renderModernTilesToCanvas,
+  saveOverlayAlignment,
+  transformPoint
+} from './overlay.js';
 
 function escapeHtml(s) {
   return String(s ?? '')
@@ -32,9 +46,48 @@ export function createViewer(
     natW: 1200,
     natH: 1573,
     isDragging: false,
+    dragKind: null, // 'pan' | 'overlay' | 'curtain'
     dragStart: { x: 0, y: 0 },
+    pointerDownPos: null,
     pinchStartDist: null,
-    pinchStartScale: 1
+    pinchStartScale: 1,
+    overlay: {
+      open: false,
+      collapsed: false,
+      fineOpen: false,
+      source: 'modern', // 'modern' | 'atlas' | 'local'
+      modernStyle: 'voyager', // 'voyager' | 'positron' | 'osm'
+      modernRegion: 'auto', // 'auto' | preset key
+      atlasMapId: '',
+      showAtlasLabels: false,
+      localUrl: '',
+      localName: '',
+      localW: 0,
+      localH: 0,
+      mode: 'opacity', // 'opacity' | 'curtain'
+      opacity: 0.65,
+      splitFrac: 0.5,
+      blend: 'normal', // 'normal' | 'multiply' | 'difference'
+      moveLayer: false,
+      tx: 0,
+      ty: 0,
+      scale: 1,
+      rotDeg: 0,
+      mediaW: 0,
+      mediaH: 0,
+      grid: null,
+      status: '',
+      statusKind: 'info',
+      ready: false
+    },
+    calib: {
+      active: false,
+      step: 0,
+      basePts: [],
+      srcPts: [],
+      prevMode: 'opacity',
+      prevOpacity: 0.65
+    }
   };
 
   let imgEl = null;
@@ -43,6 +96,7 @@ export function createViewer(
   let worldEl = null;
   let viewportEl = null;
   let currentToken = 0;
+  let overlayLoadToken = 0;
 
   container.innerHTML = `
     <div class="view-panel">
@@ -78,6 +132,7 @@ export function createViewer(
             <button type="button" class="btn-icon" id="v-btn-zoom-out" title="Alejar">−</button>
             <button type="button" class="btn-icon" id="v-btn-zoom-in" title="Acercar">+</button>
             <button type="button" class="btn-icon" id="v-btn-fit" title="Ajustar al área visible">⊡</button>
+            <button type="button" class="btn-secondary btn-compare" id="v-btn-compare" style="padding:6px 10px;font-size:0.78rem;" title="Superponer mapa actual u otro mapa">◫ Comparar</button>
             <button type="button" class="btn-secondary" id="v-btn-labels" style="padding:6px 10px;font-size:0.78rem;">Ver etiquetas</button>
             <button type="button" class="btn-secondary" id="v-btn-edit-map" style="padding:6px 10px;font-size:0.78rem;">Editar mapa</button>
             <button type="button" class="btn-icon" id="v-btn-fullscreen" title="Pantalla completa">⛶</button>
@@ -92,10 +147,123 @@ export function createViewer(
           <div class="canvas-world" id="v-world" style="display:none;">
             <div class="map-wrapper" id="v-wrapper">
               <img id="v-img" alt="Mapa bíblico">
+              <div class="overlay-clip-layer" id="v-overlay-layer" style="display:none;">
+                <div class="overlay-transform-layer" id="v-overlay-transform">
+                  <img id="v-overlay-img" class="overlay-media" alt="" style="display:none;">
+                  <canvas id="v-overlay-canvas" class="overlay-media" style="display:none;"></canvas>
+                  <svg id="v-overlay-svg"></svg>
+                  <div class="labels-layer" id="v-overlay-labels"></div>
+                </div>
+              </div>
               <svg id="v-svg"></svg>
+              <svg id="v-calib-svg" class="calib-svg"></svg>
               <div class="labels-layer" id="v-labels"></div>
             </div>
           </div>
+
+          <div class="compare-curtain-bar" id="v-curtain-bar" style="display:none;">
+            <div class="compare-curtain-handle" id="v-curtain-handle" title="Arrastra para comparar">⇔</div>
+          </div>
+
+          <div class="calib-banner" id="v-calib-banner" style="display:none;">
+            <span id="v-calib-text">Calibración</span>
+            <button type="button" class="btn-secondary" id="v-calib-cancel" style="padding:4px 10px;font-size:0.76rem;">Cancelar</button>
+          </div>
+
+          <div class="compare-panel" id="v-compare-panel" style="display:none;">
+            <div class="compare-head">
+              <span class="compare-title">◫ Superponer y comparar</span>
+              <div style="display:flex;gap:4px;">
+                <button type="button" class="btn-icon compare-xs" id="v-cmp-collapse" title="Minimizar panel">▾</button>
+                <button type="button" class="btn-icon compare-xs" id="v-cmp-close" title="Cerrar comparación">×</button>
+              </div>
+            </div>
+            <div class="compare-body" id="v-cmp-body">
+              <div class="seg-group" id="v-cmp-source-group">
+                <button type="button" class="seg-btn active" data-src="modern">🗺 Actual</button>
+                <button type="button" class="seg-btn" data-src="atlas">📜 Otro mapa</button>
+                <button type="button" class="seg-btn" data-src="local">🖼 Local</button>
+              </div>
+
+              <div id="v-cmp-modern-opts" class="compare-subopts">
+                <select id="v-cmp-modern-style">
+                  <option value="voyager">Ciudades actuales (Voyager)</option>
+                  <option value="positron">Mapa claro (ideal Multiplicar)</option>
+                  <option value="osm">OpenStreetMap</option>
+                </select>
+                <select id="v-cmp-modern-region">
+                  <option value="auto">Región automática (por nombres)</option>
+                  ${Object.entries(REGION_PRESETS)
+                    .map(([k, v]) => `<option value="${k}">${escapeHtml(v.label)}</option>`)
+                    .join('')}
+                </select>
+                <div class="compare-attrib">Datos: © OpenStreetMap · CARTO</div>
+              </div>
+
+              <div id="v-cmp-atlas-opts" class="compare-subopts" style="display:none;">
+                <select id="v-cmp-atlas-select"></select>
+                <label class="stitch-check"><input type="checkbox" id="v-cmp-atlas-labels"> Mostrar etiquetas del 2.º mapa</label>
+              </div>
+
+              <div id="v-cmp-local-opts" class="compare-subopts" style="display:none;">
+                <button type="button" class="btn-secondary" id="v-cmp-local-btn" style="width:100%;justify-content:center;">Elegir imagen local (temporal)</button>
+                <input type="file" id="v-cmp-local-file" accept="image/*" style="display:none;">
+                <div class="compare-attrib" id="v-cmp-local-name">No se sube a la nube</div>
+              </div>
+
+              <div class="compare-status" id="v-cmp-status"></div>
+
+              <div class="seg-group" id="v-cmp-mode-group">
+                <button type="button" class="seg-btn active" data-mode="opacity">Opacidad</button>
+                <button type="button" class="seg-btn" data-mode="curtain">Cortina</button>
+              </div>
+
+              <div id="v-cmp-opacity-row" class="compare-slider-row">
+                <input type="range" id="v-cmp-opacity" min="0" max="100" value="65">
+                <span id="v-cmp-opacity-val" class="compare-val">65%</span>
+                <div class="compare-quick">
+                  <button type="button" data-op="0">0</button>
+                  <button type="button" data-op="50">50</button>
+                  <button type="button" data-op="100">100</button>
+                </div>
+              </div>
+
+              <div class="compare-inline-row">
+                <label for="v-cmp-blend">Mezcla</label>
+                <select id="v-cmp-blend">
+                  <option value="normal">Normal</option>
+                  <option value="multiply">Multiplicar</option>
+                  <option value="difference">Diferencia</option>
+                </select>
+              </div>
+
+              <div class="compare-actions">
+                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-auto" title="Auto-alinear por nombres bíblicos">✨ Auto</button>
+                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-calib" title="Calibrar haciendo clic en 2 puntos en común">📍 2 pts</button>
+                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-move" title="Arrastrar la capa superpuesta">✋ Mover</button>
+                <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-fine-toggle" title="Ajuste fino de escala, rotación y posición">⚙ Fino</button>
+              </div>
+
+              <div id="v-cmp-fine-box" class="compare-fine-box" style="display:none;">
+                <div class="compare-fine-row">
+                  <span>Escala</span>
+                  <input type="range" id="v-cmp-scale" min="15" max="400" step="0.5" value="100">
+                  <span id="v-cmp-scale-val" class="compare-val">100%</span>
+                </div>
+                <div class="compare-fine-row">
+                  <span>Rotación</span>
+                  <input type="range" id="v-cmp-rot" min="-45" max="45" step="0.2" value="0">
+                  <span id="v-cmp-rot-val" class="compare-val">0°</span>
+                </div>
+                <div class="compare-fine-xy">
+                  <label>X <input type="number" id="v-cmp-tx" step="2" value="0"></label>
+                  <label>Y <input type="number" id="v-cmp-ty" step="2" value="0"></label>
+                  <button type="button" class="btn-secondary compare-act-btn" id="v-cmp-reset">Reset</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div class="zoom-badge" id="v-zoom-badge" style="display:none;">100%</div>
         </div>
       </section>
@@ -120,6 +288,7 @@ export function createViewer(
   const btnZoomIn = container.querySelector('#v-btn-zoom-in');
   const btnZoomOut = container.querySelector('#v-btn-zoom-out');
   const btnFit = container.querySelector('#v-btn-fit');
+  const btnCompare = container.querySelector('#v-btn-compare');
   const btnLabels = container.querySelector('#v-btn-labels');
   const btnEditMap = container.querySelector('#v-btn-edit-map');
   const btnFull = container.querySelector('#v-btn-fullscreen');
@@ -131,6 +300,52 @@ export function createViewer(
   imgEl = container.querySelector('#v-img');
   svgEl = container.querySelector('#v-svg');
   labelsEl = container.querySelector('#v-labels');
+
+  const overlayLayerEl = container.querySelector('#v-overlay-layer');
+  const overlayTransformEl = container.querySelector('#v-overlay-transform');
+  const overlayImgEl = container.querySelector('#v-overlay-img');
+  const overlayCanvasEl = container.querySelector('#v-overlay-canvas');
+  const overlaySvgEl = container.querySelector('#v-overlay-svg');
+  const overlayLabelsEl = container.querySelector('#v-overlay-labels');
+  const calibSvgEl = container.querySelector('#v-calib-svg');
+  const curtainBarEl = container.querySelector('#v-curtain-bar');
+  const curtainHandleEl = container.querySelector('#v-curtain-handle');
+  const calibBannerEl = container.querySelector('#v-calib-banner');
+  const calibTextEl = container.querySelector('#v-calib-text');
+  const calibCancelBtn = container.querySelector('#v-calib-cancel');
+  const comparePanelEl = container.querySelector('#v-compare-panel');
+  const cmpBodyEl = container.querySelector('#v-cmp-body');
+  const cmpCollapseBtn = container.querySelector('#v-cmp-collapse');
+  const cmpCloseBtn = container.querySelector('#v-cmp-close');
+  const cmpSourceGroup = container.querySelector('#v-cmp-source-group');
+  const cmpModernOpts = container.querySelector('#v-cmp-modern-opts');
+  const cmpModernStyleSel = container.querySelector('#v-cmp-modern-style');
+  const cmpModernRegionSel = container.querySelector('#v-cmp-modern-region');
+  const cmpAtlasOpts = container.querySelector('#v-cmp-atlas-opts');
+  const cmpAtlasSel = container.querySelector('#v-cmp-atlas-select');
+  const cmpAtlasLabelsChk = container.querySelector('#v-cmp-atlas-labels');
+  const cmpLocalOpts = container.querySelector('#v-cmp-local-opts');
+  const cmpLocalBtn = container.querySelector('#v-cmp-local-btn');
+  const cmpLocalFile = container.querySelector('#v-cmp-local-file');
+  const cmpLocalName = container.querySelector('#v-cmp-local-name');
+  const cmpStatusEl = container.querySelector('#v-cmp-status');
+  const cmpModeGroup = container.querySelector('#v-cmp-mode-group');
+  const cmpOpacityRow = container.querySelector('#v-cmp-opacity-row');
+  const cmpOpacityInput = container.querySelector('#v-cmp-opacity');
+  const cmpOpacityVal = container.querySelector('#v-cmp-opacity-val');
+  const cmpBlendSel = container.querySelector('#v-cmp-blend');
+  const cmpAutoBtn = container.querySelector('#v-cmp-auto');
+  const cmpCalibBtn = container.querySelector('#v-cmp-calib');
+  const cmpMoveBtn = container.querySelector('#v-cmp-move');
+  const cmpFineToggleBtn = container.querySelector('#v-cmp-fine-toggle');
+  const cmpFineBox = container.querySelector('#v-cmp-fine-box');
+  const cmpScaleInput = container.querySelector('#v-cmp-scale');
+  const cmpScaleVal = container.querySelector('#v-cmp-scale-val');
+  const cmpRotInput = container.querySelector('#v-cmp-rot');
+  const cmpRotVal = container.querySelector('#v-cmp-rot-val');
+  const cmpTxInput = container.querySelector('#v-cmp-tx');
+  const cmpTyInput = container.querySelector('#v-cmp-ty');
+  const cmpResetBtn = container.querySelector('#v-cmp-reset');
 
   function setMobileListCollapsed(collapsed, { refit = false } = {}) {
     state.mobileListCollapsed = Boolean(collapsed);
@@ -159,6 +374,181 @@ export function createViewer(
     return found ? found.matches : [];
   }
 
+  function getOverlayKey() {
+    const ov = state.overlay;
+    if (ov.source === 'modern') return `modern::${ov.modernRegion || 'auto'}`;
+    if (ov.source === 'atlas') return `atlas::${ov.atlasMapId || 'none'}`;
+    return `local::${ov.localName || 'temp'}`;
+  }
+
+  function setCmpStatus(msg, kind = 'info') {
+    state.overlay.status = msg;
+    state.overlay.statusKind = kind;
+    if (!cmpStatusEl) return;
+    cmpStatusEl.textContent = msg || '';
+    cmpStatusEl.style.display = msg ? 'block' : 'none';
+    cmpStatusEl.classList.toggle('ok', kind === 'ok');
+    cmpStatusEl.classList.toggle('warn', kind === 'warn');
+  }
+
+  function syncFineInputs() {
+    const ov = state.overlay;
+    cmpScaleInput.value = String(Math.round(Math.max(15, Math.min(400, ov.scale * 100)) * 2) / 2);
+    cmpScaleVal.textContent = `${Math.round(ov.scale * 100)}%`;
+    cmpRotInput.value = String(Math.round(Math.max(-45, Math.min(45, ov.rotDeg)) * 5) / 5);
+    cmpRotVal.textContent = `${ov.rotDeg.toFixed(1).replace(/\.0$/, '')}°`;
+    cmpTxInput.value = String(Math.round(ov.tx));
+    cmpTyInput.value = String(Math.round(ov.ty));
+  }
+
+  function saveCurrentAlignment() {
+    const map = getActiveMap();
+    if (!map || !state.overlay.ready) return;
+    const ov = state.overlay;
+    const payload = {
+      tx: ov.tx,
+      ty: ov.ty,
+      scale: ov.scale,
+      rotDeg: ov.rotDeg
+    };
+    if (ov.source === 'modern' && ov.grid) payload.grid = ov.grid;
+    saveOverlayAlignment(map.id, getOverlayKey(), payload);
+  }
+
+  function renderCalibMarkers() {
+    calibSvgEl.setAttribute('viewBox', `0 0 ${state.natW} ${state.natH}`);
+    if (!state.calib.active) {
+      calibSvgEl.innerHTML = '';
+      calibBannerEl.style.display = 'none';
+      viewportEl.classList.remove('calib-active');
+      return;
+    }
+
+    viewportEl.classList.add('calib-active');
+    calibBannerEl.style.display = 'flex';
+    const messages = [
+      'Paso 1/4: Haz clic en el 1.er lugar en el mapa BASE (ej. Jerusalén)',
+      'Paso 2/4: Haz clic en el 2.º lugar en el mapa BASE (ej. Dan o Hebrón)',
+      'Paso 3/4: Haz clic en ese MISMO 1.er lugar en la capa SUPERPUESTA',
+      'Paso 4/4: Haz clic en ese MISMO 2.º lugar en la capa SUPERPUESTA'
+    ];
+    calibTextEl.textContent = messages[state.calib.step] || messages[0];
+
+    const inv = Math.max(0.45, Math.min(2.6, 1 / state.view.scale));
+    const r = 10 * inv;
+    const fs = 12 * inv;
+    const sw = 2 * inv;
+    const parts = [];
+
+    state.calib.basePts.forEach((pt, idx) => {
+      parts.push(
+        `<g><circle cx="${pt.x}" cy="${pt.y}" r="${r}" fill="#9e2a2b" stroke="#fff" stroke-width="${sw}"/>` +
+          `<text x="${pt.x}" y="${pt.y + fs * 0.35}" text-anchor="middle" fill="#fff" font-size="${fs}" font-weight="700">${idx + 1}</text></g>`
+      );
+    });
+
+    const curT = {
+      tx: state.overlay.tx,
+      ty: state.overlay.ty,
+      scale: state.overlay.scale,
+      rotDeg: state.overlay.rotDeg
+    };
+    state.calib.srcPts.forEach((pt, idx) => {
+      const bp = transformPoint(pt.x, pt.y, curT);
+      parts.push(
+        `<g><circle cx="${bp.x}" cy="${bp.y}" r="${r}" fill="#1f5e78" stroke="#fff" stroke-width="${sw}"/>` +
+          `<text x="${bp.x}" y="${bp.y + fs * 0.35}" text-anchor="middle" fill="#fff" font-size="${fs}" font-weight="700">${idx + 1}'</text></g>`
+      );
+    });
+
+    calibSvgEl.innerHTML = parts.join('');
+  }
+
+  function renderAtlasOverlayLabels() {
+    overlaySvgEl.innerHTML = '';
+    overlayLabelsEl.innerHTML = '';
+    const ov = state.overlay;
+    if (!ov.open || ov.source !== 'atlas' || !ov.showAtlasLabels || !ov.ready) return;
+    const ovMap = getMaps().find((m) => m.id === ov.atlasMapId);
+    if (!ovMap) return;
+    const sx = ovMap.refW ? ov.mediaW / ovMap.refW : 1;
+    const sy = ovMap.refH ? ov.mediaH / ovMap.refH : 1;
+    overlaySvgEl.setAttribute('viewBox', `0 0 ${ov.mediaW} ${ov.mediaH}`);
+
+    const frag = document.createDocumentFragment();
+    for (const item of (ovMap.data || []).slice(0, 500)) {
+      const pts = (item.c || []).map((p) => [p[0] * sx, p[1] * sy]);
+      if (pts.length < 3) continue;
+      const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
+      poly.setAttribute('points', pts.map((p) => p.join(',')).join(' '));
+      poly.classList.add('viewer-poly-overlay');
+      overlaySvgEl.appendChild(poly);
+
+      const b = calcularCentroideYBounds(pts);
+      const tag = document.createElement('div');
+      tag.className = 'viewer-tag overlay-tag';
+      tag.textContent = item.t;
+      tag.style.left = `${b.cx}px`;
+      tag.style.top = `${b.minY}px`;
+      frag.appendChild(tag);
+    }
+    overlayLabelsEl.appendChild(frag);
+  }
+
+  function updateOverlayVisuals() {
+    const ov = state.overlay;
+    const active = ov.open && ov.ready;
+    btnCompare.classList.toggle('active', ov.open);
+    comparePanelEl.style.display = ov.open ? 'flex' : 'none';
+    cmpBodyEl.style.display = ov.collapsed ? 'none' : 'flex';
+    cmpCollapseBtn.textContent = ov.collapsed ? '▴' : '▾';
+    cmpFineBox.style.display = ov.fineOpen ? 'flex' : 'none';
+    cmpFineToggleBtn.classList.toggle('active', ov.fineOpen);
+    cmpMoveBtn.classList.toggle('active', ov.moveLayer);
+    cmpCalibBtn.classList.toggle('active', state.calib.active);
+    viewportEl.classList.toggle('move-overlay-active', ov.open && ov.moveLayer && !state.calib.active);
+
+    const hideDuringBaseCalib = state.calib.active && state.calib.step < 2;
+    overlayLayerEl.style.display = active && !hideDuringBaseCalib ? 'block' : 'none';
+
+    const showCurtain = active && !state.calib.active && ov.mode === 'curtain';
+    curtainBarEl.style.display = showCurtain ? 'block' : 'none';
+    cmpOpacityRow.style.display = ov.mode === 'opacity' ? 'flex' : 'none';
+
+    if (!active) {
+      renderCalibMarkers();
+      return;
+    }
+
+    const effOpacity = state.calib.active
+      ? state.calib.step < 2
+        ? 0
+        : 1
+      : ov.mode === 'curtain'
+        ? 1
+        : ov.opacity;
+    overlayLayerEl.style.opacity = String(effOpacity);
+    overlayLayerEl.style.mixBlendMode = ov.blend || 'normal';
+    overlayTransformEl.style.transform = `translate(${ov.tx}px, ${ov.ty}px) rotate(${ov.rotDeg}deg) scale(${ov.scale})`;
+
+    if (showCurtain) {
+      const vw = viewportEl.clientWidth || 1;
+      const screenSplitX = ov.splitFrac * vw;
+      curtainBarEl.style.left = `${screenSplitX}px`;
+      const mapSplitX = (screenSplitX - state.view.x) / Math.max(0.0001, state.view.scale);
+      const rightInset = Math.max(0, Math.min(state.natW, state.natW - mapSplitX));
+      overlayLayerEl.style.clipPath = `inset(0px ${rightInset}px 0px 0px)`;
+    } else {
+      overlayLayerEl.style.clipPath = '';
+    }
+
+    const effTagInv = Math.max(0.3, Math.min(2.6, 1 / (state.view.scale * Math.max(0.1, ov.scale))));
+    overlayLabelsEl.querySelectorAll('.viewer-tag').forEach((el) => {
+      el.style.transform = `translate(-50%, -125%) scale(${effTagInv})`;
+    });
+    renderCalibMarkers();
+  }
+
   function applyTransform() {
     worldEl.style.transform = `translate(${state.view.x}px, ${state.view.y}px) scale(${state.view.scale})`;
     zoomBadge.textContent = `${Math.round(state.view.scale * 100)}%`;
@@ -166,6 +556,297 @@ export function createViewer(
     labelsEl.querySelectorAll('.viewer-tag').forEach((el) => {
       el.style.transform = `translate(-50%, -125%) scale(${inv})`;
     });
+    updateOverlayVisuals();
+  }
+
+  function cancelCalibration() {
+    if (!state.calib.active) return;
+    state.calib.active = false;
+    state.calib.step = 0;
+    state.calib.basePts = [];
+    state.calib.srcPts = [];
+    state.overlay.mode = state.calib.prevMode;
+    state.overlay.opacity = state.calib.prevOpacity;
+    updateOverlayVisuals();
+  }
+
+  function startCalibration() {
+    if (!state.overlay.open || !state.overlay.ready) {
+      toast?.('Primero carga la capa que deseas superponer', 'info');
+      return;
+    }
+    state.overlay.moveLayer = false;
+    state.calib = {
+      active: true,
+      step: 0,
+      basePts: [],
+      srcPts: [],
+      prevMode: state.overlay.mode,
+      prevOpacity: state.overlay.opacity
+    };
+    updateOverlayVisuals();
+  }
+
+  function screenToBasePoint(clientX, clientY) {
+    const rect = viewportEl.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    return {
+      x: (sx - state.view.x) / Math.max(0.0001, state.view.scale),
+      y: (sy - state.view.y) / Math.max(0.0001, state.view.scale)
+    };
+  }
+
+  function handleCalibrationClick(clientX, clientY) {
+    const bp = screenToBasePoint(clientX, clientY);
+    if (state.calib.step < 2) {
+      state.calib.basePts.push(bp);
+      state.calib.step += 1;
+      updateOverlayVisuals();
+      return;
+    }
+
+    const srcPt = inverseTransformPoint(bp.x, bp.y, {
+      tx: state.overlay.tx,
+      ty: state.overlay.ty,
+      scale: state.overlay.scale,
+      rotDeg: state.overlay.rotDeg
+    });
+    state.calib.srcPts.push(srcPt);
+    state.calib.step += 1;
+
+    if (state.calib.step >= 4) {
+      const fit = fitTwoPointSimilarity(
+        state.calib.srcPts[0],
+        state.calib.srcPts[1],
+        state.calib.basePts[0],
+        state.calib.basePts[1]
+      );
+      state.calib.active = false;
+      state.calib.step = 0;
+      state.overlay.mode = state.calib.prevMode;
+      state.overlay.opacity = state.calib.prevOpacity;
+      if (fit) {
+        state.overlay.tx = fit.tx;
+        state.overlay.ty = fit.ty;
+        state.overlay.scale = fit.scale;
+        state.overlay.rotDeg = fit.rotDeg;
+        syncFineInputs();
+        saveCurrentAlignment();
+        setCmpStatus('✓ Calibración de 2 puntos aplicada y guardada.', 'ok');
+        toast?.('Capas calibradas con éxito', 'ok');
+      } else {
+        toast?.('Puntos demasiado cercanos; intenta elegir 2 lugares más separados', 'error');
+      }
+      state.calib.basePts = [];
+      state.calib.srcPts = [];
+    }
+    updateOverlayVisuals();
+  }
+
+  function populateAtlasSelect() {
+    const maps = getMaps();
+    const others = maps.filter((m) => m.id !== state.activeMapId);
+    if (!others.some((m) => m.id === state.overlay.atlasMapId)) {
+      state.overlay.atlasMapId = others[0]?.id || '';
+    }
+    cmpAtlasSel.innerHTML = others.length
+      ? others
+          .map(
+            (m) =>
+              `<option value="${escapeHtml(m.id)}" ${m.id === state.overlay.atlasMapId ? 'selected' : ''}>${escapeHtml(m.title)}</option>`
+          )
+          .join('')
+      : '<option value="">(No hay otros mapas)</option>';
+  }
+
+  function centerFitLocalOverlay(w, h) {
+    const scale = Math.min(state.natW / Math.max(1, w), state.natH / Math.max(1, h));
+    state.overlay.scale = scale;
+    state.overlay.rotDeg = 0;
+    state.overlay.tx = (state.natW - w * scale) / 2;
+    state.overlay.ty = (state.natH - h * scale) / 2;
+  }
+
+  async function loadOverlaySource({ forceAuto = false, keepSaved = true, tilesOnly = false } = {}) {
+    const map = getActiveMap();
+    if (!map || !state.overlay.open) return;
+    const myTok = ++overlayLoadToken;
+    const ov = state.overlay;
+
+    cmpModernOpts.style.display = ov.source === 'modern' ? 'flex' : 'none';
+    cmpAtlasOpts.style.display = ov.source === 'atlas' ? 'flex' : 'none';
+    cmpLocalOpts.style.display = ov.source === 'local' ? 'flex' : 'none';
+
+    if (ov.source === 'modern') {
+      overlayImgEl.style.display = 'none';
+      overlayCanvasEl.style.display = 'block';
+      overlaySvgEl.innerHTML = '';
+      overlayLabelsEl.innerHTML = '';
+
+      let grid = ov.grid;
+      let transform = { tx: ov.tx, ty: ov.ty, scale: ov.scale, rotDeg: ov.rotDeg };
+      let statusMsg = ov.status;
+      let statusKind = ov.statusKind;
+
+      if (!tilesOnly || !grid) {
+        const saved = keepSaved && !forceAuto ? loadSavedOverlayAlignment(map.id, getOverlayKey()) : null;
+        if (saved && saved.grid) {
+          grid = saved.grid;
+          transform = { tx: saved.tx, ty: saved.ty, scale: saved.scale, rotDeg: saved.rotDeg || 0 };
+          statusMsg = '✓ Alineación guardada restaurada.';
+          statusKind = 'ok';
+        } else if (ov.modernRegion === 'auto') {
+          const auto = autoAlignModernMap(map, state.natW, state.natH);
+          if (auto.ok) {
+            grid = auto.grid;
+            transform = auto.transform;
+            statusMsg = `✓ Auto-alineado con ${auto.inlierCount} lugares (${auto.matchedNames.slice(0, 4).join(', ')}${auto.matchedNames.length > 4 ? '…' : ''}).`;
+            statusKind = 'ok';
+          } else {
+            const preset = buildRegionalModernGrid('tierra-prometida', state.natW, state.natH);
+            grid = preset.grid;
+            transform = preset.transform;
+            statusMsg = `⚠ ${auto.reason}`;
+            statusKind = 'warn';
+          }
+        } else {
+          const preset = buildRegionalModernGrid(ov.modernRegion, state.natW, state.natH);
+          grid = preset.grid;
+          transform = preset.transform;
+          statusMsg = `Región: ${REGION_PRESETS[ov.modernRegion]?.label || ov.modernRegion}. Usa 📍 2 pts para afinar.`;
+          statusKind = 'info';
+        }
+      }
+
+      ov.grid = grid;
+      ov.mediaW = grid.canvasW;
+      ov.mediaH = grid.canvasH;
+      ov.tx = transform.tx;
+      ov.ty = transform.ty;
+      ov.scale = transform.scale;
+      ov.rotDeg = transform.rotDeg;
+      ov.ready = true;
+      syncFineInputs();
+      setCmpStatus(`${statusMsg ? `${statusMsg} ` : ''}Cargando mapa moderno...`, statusKind);
+      updateOverlayVisuals();
+
+      const res = await renderModernTilesToCanvas(
+        overlayCanvasEl,
+        grid,
+        ov.modernStyle,
+        () => myTok !== overlayLoadToken
+      );
+      if (myTok !== overlayLoadToken) return;
+      if (res.loaded === 0) {
+        setCmpStatus('⚠ No se pudieron descargar las baldosas del mapa moderno.', 'warn');
+      } else {
+        setCmpStatus(statusMsg || `Mapa moderno listo (${res.loaded} cuadrantes).`, statusKind);
+      }
+      updateOverlayVisuals();
+      return;
+    }
+
+    if (ov.source === 'atlas') {
+      overlayCanvasEl.style.display = 'none';
+      populateAtlasSelect();
+      const ovMap = getMaps().find((m) => m.id === ov.atlasMapId);
+      if (!ovMap) {
+        ov.ready = false;
+        overlayImgEl.style.display = 'none';
+        setCmpStatus('No hay otro mapa disponible para superponer.', 'warn');
+        updateOverlayVisuals();
+        return;
+      }
+
+      setCmpStatus('Cargando 2.º mapa local...', 'info');
+      const url = await resolveMapImageUrl(ovMap);
+      if (myTok !== overlayLoadToken) return;
+      if (!url) {
+        ov.ready = false;
+        overlayImgEl.style.display = 'none';
+        setCmpStatus(`⚠ Falta vincular la imagen local de "${ovMap.title}".`, 'warn');
+        updateOverlayVisuals();
+        return;
+      }
+
+      await new Promise((resolve) => {
+        overlayImgEl.onload = () => resolve();
+        overlayImgEl.onerror = () => resolve();
+        overlayImgEl.src = url;
+      });
+      if (myTok !== overlayLoadToken) return;
+
+      const overW = overlayImgEl.naturalWidth || ovMap.refW || 1200;
+      const overH = overlayImgEl.naturalHeight || ovMap.refH || 1573;
+      overlayImgEl.style.width = `${overW}px`;
+      overlayImgEl.style.height = `${overH}px`;
+      overlayImgEl.style.display = 'block';
+      ov.mediaW = overW;
+      ov.mediaH = overH;
+      ov.ready = true;
+
+      const saved = keepSaved && !forceAuto ? loadSavedOverlayAlignment(map.id, getOverlayKey()) : null;
+      if (saved) {
+        ov.tx = saved.tx;
+        ov.ty = saved.ty;
+        ov.scale = saved.scale;
+        ov.rotDeg = saved.rotDeg || 0;
+        setCmpStatus('✓ Alineación guardada restaurada.', 'ok');
+      } else {
+        const auto = autoAlignTwoMaps(map, ovMap, state.natW, state.natH, overW, overH);
+        if (auto.ok) {
+          ov.tx = auto.transform.tx;
+          ov.ty = auto.transform.ty;
+          ov.scale = auto.transform.scale;
+          ov.rotDeg = auto.transform.rotDeg;
+          setCmpStatus(
+            `✓ Auto-alineado con ${auto.inlierCount} lugares en común (${auto.matchedNames.slice(0, 4).join(', ')}${auto.matchedNames.length > 4 ? '…' : ''}).`,
+            'ok'
+          );
+        } else {
+          centerFitLocalOverlay(overW, overH);
+          setCmpStatus(`⚠ ${auto.reason} Usa 📍 2 pts o ✋ Mover.`, 'warn');
+        }
+      }
+      syncFineInputs();
+      renderAtlasOverlayLabels();
+      updateOverlayVisuals();
+      return;
+    }
+
+    // source === 'local'
+    overlayCanvasEl.style.display = 'none';
+    overlaySvgEl.innerHTML = '';
+    overlayLabelsEl.innerHTML = '';
+    if (!ov.localUrl) {
+      ov.ready = false;
+      overlayImgEl.style.display = 'none';
+      setCmpStatus('Elige una imagen local (ej. captura de Google Maps) para superponerla.', 'info');
+      updateOverlayVisuals();
+      return;
+    }
+
+    overlayImgEl.src = ov.localUrl;
+    overlayImgEl.style.width = `${ov.localW}px`;
+    overlayImgEl.style.height = `${ov.localH}px`;
+    overlayImgEl.style.display = 'block';
+    ov.mediaW = ov.localW;
+    ov.mediaH = ov.localH;
+    ov.ready = true;
+    const saved = keepSaved && !forceAuto ? loadSavedOverlayAlignment(map.id, getOverlayKey()) : null;
+    if (saved) {
+      ov.tx = saved.tx;
+      ov.ty = saved.ty;
+      ov.scale = saved.scale;
+      ov.rotDeg = saved.rotDeg || 0;
+      setCmpStatus('✓ Alineación guardada restaurada.', 'ok');
+    } else {
+      centerFitLocalOverlay(ov.localW, ov.localH);
+      setCmpStatus('Usa 📍 2 pts para calzar esta imagen exactamente sobre el mapa base.', 'info');
+    }
+    syncFineInputs();
+    updateOverlayVisuals();
   }
 
   function fitToViewport() {
@@ -356,10 +1037,15 @@ export function createViewer(
       worldEl.style.display = 'block';
       zoomBadge.style.display = 'block';
 
+      if (state.calib.active) cancelCalibration();
       renderOverlays();
       const matches = getActiveMatches();
       if (matches[matchIdx]) focusOnMatch(matches[matchIdx]);
       else fitToViewport();
+
+      if (state.overlay.open) {
+        loadOverlaySource({ keepSaved: true });
+      }
     } catch (err) {
       if (myToken !== currentToken) return;
       emptyEl.innerHTML = `<div style="color:#f5a3a3;">${escapeHtml(err.message || 'Error al cargar mapa')}</div>`;
@@ -783,6 +1469,261 @@ export function createViewer(
     renderOverlays();
   });
 
+  // ===== EVENTOS DE SUPERPOSICIÓN / COMPARACIÓN =====
+  const stopPanelBubble = (el) => {
+    ['mousedown', 'wheel', 'touchstart', 'touchmove'].forEach((evt) => {
+      el?.addEventListener(evt, (e) => e.stopPropagation(), { passive: true });
+    });
+  };
+  stopPanelBubble(comparePanelEl);
+  stopPanelBubble(calibBannerEl);
+
+  btnCompare.addEventListener('click', () => {
+    const map = getActiveMap();
+    if (!map) {
+      toast?.('Primero selecciona un mapa para comparar', 'info');
+      return;
+    }
+    state.overlay.open = !state.overlay.open;
+    if (!state.overlay.open) {
+      cancelCalibration();
+      state.overlay.moveLayer = false;
+      updateOverlayVisuals();
+      return;
+    }
+    populateAtlasSelect();
+    updateOverlayVisuals();
+    loadOverlaySource({ keepSaved: true });
+  });
+
+  cmpCollapseBtn.addEventListener('click', () => {
+    state.overlay.collapsed = !state.overlay.collapsed;
+    updateOverlayVisuals();
+  });
+
+  cmpCloseBtn.addEventListener('click', () => {
+    cancelCalibration();
+    state.overlay.open = false;
+    state.overlay.moveLayer = false;
+    updateOverlayVisuals();
+  });
+
+  cmpSourceGroup.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      cancelCalibration();
+      state.overlay.source = btn.dataset.src;
+      cmpSourceGroup.querySelectorAll('.seg-btn').forEach((b) =>
+        b.classList.toggle('active', b.dataset.src === state.overlay.source)
+      );
+      loadOverlaySource({ keepSaved: true });
+    });
+  });
+
+  cmpModernStyleSel.addEventListener('change', () => {
+    state.overlay.modernStyle = cmpModernStyleSel.value;
+    loadOverlaySource({ tilesOnly: true, keepSaved: true });
+  });
+
+  cmpModernRegionSel.addEventListener('change', () => {
+    cancelCalibration();
+    state.overlay.modernRegion = cmpModernRegionSel.value;
+    loadOverlaySource({ forceAuto: true, keepSaved: false });
+  });
+
+  cmpAtlasSel.addEventListener('change', () => {
+    cancelCalibration();
+    state.overlay.atlasMapId = cmpAtlasSel.value;
+    loadOverlaySource({ keepSaved: true });
+  });
+
+  cmpAtlasLabelsChk.addEventListener('change', () => {
+    state.overlay.showAtlasLabels = cmpAtlasLabelsChk.checked;
+    renderAtlasOverlayLabels();
+    updateOverlayVisuals();
+  });
+
+  cmpLocalBtn.addEventListener('click', () => {
+    cmpLocalFile.value = '';
+    cmpLocalFile.click();
+  });
+
+  cmpLocalFile.addEventListener('change', async () => {
+    const file = cmpLocalFile.files?.[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    if (state.overlay.localUrl) {
+      try {
+        URL.revokeObjectURL(state.overlay.localUrl);
+      } catch {
+        // ignorar
+      }
+    }
+    const url = URL.createObjectURL(file);
+    const probe = new Image();
+    await new Promise((resolve) => {
+      probe.onload = () => resolve();
+      probe.onerror = () => resolve();
+      probe.src = url;
+    });
+    if (!probe.naturalWidth) {
+      URL.revokeObjectURL(url);
+      toast?.('No se pudo leer la imagen seleccionada', 'error');
+      return;
+    }
+    state.overlay.localUrl = url;
+    state.overlay.localName = file.name;
+    state.overlay.localW = probe.naturalWidth;
+    state.overlay.localH = probe.naturalHeight;
+    cmpLocalName.textContent = `${file.name} (${probe.naturalWidth} × ${probe.naturalHeight} px · solo local)`;
+    loadOverlaySource({ keepSaved: true });
+  });
+
+  cmpModeGroup.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      cancelCalibration();
+      state.overlay.mode = btn.dataset.mode;
+      cmpModeGroup.querySelectorAll('.seg-btn').forEach((b) =>
+        b.classList.toggle('active', b.dataset.mode === state.overlay.mode)
+      );
+      updateOverlayVisuals();
+    });
+  });
+
+  const setOpacityPct = (pct) => {
+    const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+    state.overlay.opacity = clamped / 100;
+    cmpOpacityInput.value = String(clamped);
+    cmpOpacityVal.textContent = `${Math.round(clamped)}%`;
+    updateOverlayVisuals();
+  };
+  cmpOpacityInput.addEventListener('input', () => setOpacityPct(cmpOpacityInput.value));
+  cmpOpacityRow.querySelectorAll('[data-op]').forEach((btn) => {
+    btn.addEventListener('click', () => setOpacityPct(btn.dataset.op));
+  });
+
+  cmpBlendSel.addEventListener('change', () => {
+    state.overlay.blend = cmpBlendSel.value;
+    updateOverlayVisuals();
+  });
+
+  cmpAutoBtn.addEventListener('click', () => {
+    const map = getActiveMap();
+    if (!map) return;
+    cancelCalibration();
+    clearOverlayAlignment(map.id, getOverlayKey());
+    if (state.overlay.source === 'modern' && state.overlay.modernRegion !== 'auto') {
+      state.overlay.modernRegion = 'auto';
+      cmpModernRegionSel.value = 'auto';
+    }
+    loadOverlaySource({ forceAuto: true, keepSaved: false });
+  });
+
+  cmpCalibBtn.addEventListener('click', () => {
+    if (state.calib.active) cancelCalibration();
+    else startCalibration();
+  });
+
+  calibCancelBtn.addEventListener('click', () => cancelCalibration());
+
+  cmpMoveBtn.addEventListener('click', () => {
+    if (state.calib.active) cancelCalibration();
+    state.overlay.moveLayer = !state.overlay.moveLayer;
+    updateOverlayVisuals();
+    if (state.overlay.moveLayer) {
+      toast?.('Arrastra en el mapa para mover la capa superpuesta', 'info');
+    }
+  });
+
+  cmpFineToggleBtn.addEventListener('click', () => {
+    state.overlay.fineOpen = !state.overlay.fineOpen;
+    updateOverlayVisuals();
+  });
+
+  const getBaseCenterPivot = () => {
+    const vw = viewportEl.clientWidth || state.natW;
+    const vh = viewportEl.clientHeight || state.natH;
+    return {
+      x: (vw / 2 - state.view.x) / Math.max(0.0001, state.view.scale),
+      y: (vh / 2 - state.view.y) / Math.max(0.0001, state.view.scale)
+    };
+  };
+
+  cmpScaleInput.addEventListener('input', () => {
+    if (!state.overlay.ready) return;
+    const nextScale = Math.max(0.15, Math.min(4, Number(cmpScaleInput.value) / 100));
+    const piv = getBaseCenterPivot();
+    const t = pivotTransform(
+      { tx: state.overlay.tx, ty: state.overlay.ty, scale: state.overlay.scale, rotDeg: state.overlay.rotDeg },
+      piv.x,
+      piv.y,
+      nextScale,
+      state.overlay.rotDeg
+    );
+    state.overlay.tx = t.tx;
+    state.overlay.ty = t.ty;
+    state.overlay.scale = t.scale;
+    syncFineInputs();
+    saveCurrentAlignment();
+    updateOverlayVisuals();
+  });
+
+  cmpRotInput.addEventListener('input', () => {
+    if (!state.overlay.ready) return;
+    const nextRot = Number(cmpRotInput.value) || 0;
+    const piv = getBaseCenterPivot();
+    const t = pivotTransform(
+      { tx: state.overlay.tx, ty: state.overlay.ty, scale: state.overlay.scale, rotDeg: state.overlay.rotDeg },
+      piv.x,
+      piv.y,
+      state.overlay.scale,
+      nextRot
+    );
+    state.overlay.tx = t.tx;
+    state.overlay.ty = t.ty;
+    state.overlay.rotDeg = t.rotDeg;
+    syncFineInputs();
+    saveCurrentAlignment();
+    updateOverlayVisuals();
+  });
+
+  cmpTxInput.addEventListener('input', () => {
+    state.overlay.tx = Number(cmpTxInput.value) || 0;
+    saveCurrentAlignment();
+    updateOverlayVisuals();
+  });
+
+  cmpTyInput.addEventListener('input', () => {
+    state.overlay.ty = Number(cmpTyInput.value) || 0;
+    saveCurrentAlignment();
+    updateOverlayVisuals();
+  });
+
+  cmpResetBtn.addEventListener('click', () => {
+    const map = getActiveMap();
+    if (!map) return;
+    clearOverlayAlignment(map.id, getOverlayKey());
+    loadOverlaySource({ forceAuto: true, keepSaved: false });
+    toast?.('Alineación restablecida', 'info');
+  });
+
+  // Cortina arrastrable (ratón + tacto)
+  curtainBarEl.addEventListener('mousedown', (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    state.isDragging = true;
+    state.dragKind = 'curtain';
+  });
+  curtainBarEl.addEventListener(
+    'touchstart',
+    (e) => {
+      e.stopPropagation();
+      if (e.touches.length === 1) {
+        state.isDragging = true;
+        state.dragKind = 'curtain';
+      }
+    },
+    { passive: true }
+  );
+
   btnEditMap.addEventListener('click', () => {
     const map = getActiveMap();
     if (map && onOpenInEditor) onOpenInEditor(map.id);
@@ -814,32 +1755,66 @@ export function createViewer(
   viewportEl.addEventListener('mousedown', (e) => {
     if (e.button !== 0 && e.button !== 1) return;
     state.isDragging = true;
+    state.pointerDownPos = { x: e.clientX, y: e.clientY };
     state.dragStart = { x: e.clientX, y: e.clientY };
-    viewportEl.classList.add('dragging');
+    if (state.overlay.open && state.overlay.moveLayer && !state.calib.active) {
+      state.dragKind = 'overlay';
+    } else {
+      state.dragKind = 'pan';
+      viewportEl.classList.add('dragging');
+    }
   });
 
   window.addEventListener('mousemove', (e) => {
     if (!state.isDragging) return;
-    state.view.x += e.clientX - state.dragStart.x;
-    state.view.y += e.clientY - state.dragStart.y;
+    if (state.dragKind === 'curtain') {
+      const rect = viewportEl.getBoundingClientRect();
+      const frac = (e.clientX - rect.left) / Math.max(1, rect.width);
+      state.overlay.splitFrac = Math.max(0.02, Math.min(0.98, frac));
+      updateOverlayVisuals();
+      return;
+    }
+    const dx = e.clientX - state.dragStart.x;
+    const dy = e.clientY - state.dragStart.y;
     state.dragStart = { x: e.clientX, y: e.clientY };
+    if (state.dragKind === 'overlay') {
+      state.overlay.tx += dx / Math.max(0.0001, state.view.scale);
+      state.overlay.ty += dy / Math.max(0.0001, state.view.scale);
+      syncFineInputs();
+      updateOverlayVisuals();
+      return;
+    }
+    state.view.x += dx;
+    state.view.y += dy;
     applyTransform();
   });
 
-  window.addEventListener('mouseup', () => {
+  window.addEventListener('mouseup', (e) => {
+    if (state.isDragging && state.dragKind === 'overlay') {
+      saveCurrentAlignment();
+    } else if (state.isDragging && state.dragKind === 'pan' && state.calib.active && state.pointerDownPos) {
+      const moved = Math.hypot(e.clientX - state.pointerDownPos.x, e.clientY - state.pointerDownPos.y);
+      if (moved < 6) handleCalibrationClick(e.clientX, e.clientY);
+    }
     state.isDragging = false;
+    state.dragKind = null;
+    state.pointerDownPos = null;
     viewportEl.classList.remove('dragging');
   });
 
-  // Touch pan + pinch-to-zoom
+  // Touch pan + pinch-to-zoom + cortina / mover capa
   viewportEl.addEventListener(
     'touchstart',
     (e) => {
       if (e.touches.length === 1) {
         state.isDragging = true;
         state.dragStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        state.pointerDownPos = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        state.dragKind =
+          state.overlay.open && state.overlay.moveLayer && !state.calib.active ? 'overlay' : 'pan';
       } else if (e.touches.length === 2) {
         state.isDragging = false;
+        state.dragKind = null;
         const dx = e.touches[0].clientX - e.touches[1].clientX;
         const dy = e.touches[0].clientY - e.touches[1].clientY;
         state.pinchStartDist = Math.hypot(dx, dy);
@@ -854,9 +1829,25 @@ export function createViewer(
     (e) => {
       if (e.touches.length === 1 && state.isDragging) {
         e.preventDefault();
-        state.view.x += e.touches[0].clientX - state.dragStart.x;
-        state.view.y += e.touches[0].clientY - state.dragStart.y;
+        if (state.dragKind === 'curtain') {
+          const rect = viewportEl.getBoundingClientRect();
+          const frac = (e.touches[0].clientX - rect.left) / Math.max(1, rect.width);
+          state.overlay.splitFrac = Math.max(0.02, Math.min(0.98, frac));
+          updateOverlayVisuals();
+          return;
+        }
+        const dx = e.touches[0].clientX - state.dragStart.x;
+        const dy = e.touches[0].clientY - state.dragStart.y;
         state.dragStart = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        if (state.dragKind === 'overlay') {
+          state.overlay.tx += dx / Math.max(0.0001, state.view.scale);
+          state.overlay.ty += dy / Math.max(0.0001, state.view.scale);
+          syncFineInputs();
+          updateOverlayVisuals();
+          return;
+        }
+        state.view.x += dx;
+        state.view.y += dy;
         applyTransform();
       } else if (e.touches.length === 2 && state.pinchStartDist) {
         e.preventDefault();
@@ -878,7 +1869,12 @@ export function createViewer(
   );
 
   viewportEl.addEventListener('touchend', () => {
+    if (state.isDragging && state.dragKind === 'overlay') {
+      saveCurrentAlignment();
+    }
     state.isDragging = false;
+    state.dragKind = null;
+    state.pointerDownPos = null;
     state.pinchStartDist = null;
   });
 
@@ -899,6 +1895,7 @@ export function createViewer(
           exact: Boolean(state.exactTarget)
         });
       }
+      populateAtlasSelect();
       renderSidebar();
       if (state.activeMapId) {
         selectMap(state.activeMapId, state.activeMatchIdx, false);
